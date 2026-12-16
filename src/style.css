@@ -10,7 +10,9 @@ html, body { margin:0; height:100%; background:var(--bg); color:var(--text); fon
 .row { display:flex; flex:1 1 0; min-height:0; }
 .slot { flex:1 1 0; display:flex; min-width:0; min-height:0; border-radius:8px; }
 .slot > .panel { flex:1; }
-.row.bottom select.coin { max-width:115px; }
+.row.bottom select.coin, .row.top select.coin { max-width:115px; }
+.menu-body.help { white-space:normal; width:290px; font-size:12px; gap:0; padding:8px 10px; }
+.menu-body.help p { margin:6px 0 0; }
 .row.bottom .controls { gap:3px; }
 .gutter { flex:none; display:flex; align-items:center; justify-content:center; touch-action:none; }
 .gutter.v { width:6px; cursor:col-resize; }
