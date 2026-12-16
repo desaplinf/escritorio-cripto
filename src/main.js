@@ -13,6 +13,7 @@ const h = (tag, attrs = {}, ...kids) => {
   for (const [k, v] of Object.entries(attrs)) {
     if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
     else if (k === 'class') el.className = v;
+    else if (k === 'checked') el.checked = !!v;
     else if (v !== undefined && v !== null && v !== false) el.setAttribute(k, v === true ? '' : v);
   }
   kids.flat().forEach((c) => el.append(c?.nodeType ? c : document.createTextNode(c ?? '')));
@@ -29,6 +30,8 @@ const toChartTime = (ms) => Math.floor(ms / 1000) - new Date(ms).getTimezoneOffs
 const fmtDate = (ms, withTime = true) => new Date(ms).toLocaleString('es-ES', withTime
   ? { day: '2-digit', month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' }
   : { day: '2-digit', month: '2-digit', year: 'numeric' });
+const fmtHour = (ms) => new Date(ms).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
+const fmtSince = (ms) => (new Date(ms).toDateString() === new Date().toDateString() ? '' : 'ayer ') + fmtHour(ms);
 
 const RANGES = {
   '1D': 86400e3, '1S': 7 * 86400e3, '1M': 30 * 86400e3, '3M': 91 * 86400e3, '6M': 182 * 86400e3,
@@ -37,6 +40,10 @@ const RANGES = {
 const RANGE_LABEL = { '1D': '1 día', '1S': '1 semana', '1M': '1 mes', '3M': '3 meses', '6M': '6 meses', '1A': '1 año', '3A': '3 años', MAX: 'Todo', custom: 'Fechas…' };
 const HIST_INTERVALS = ['auto', '5m', '15m', '1h', '4h', '1d', '1w'];
 const LIVE_INTERVALS = ['1s', '1m', '3m', '5m', '15m'];
+// Ventana de estudio del panel en vivo: cuánto tiempo hacia atrás se muestra (máx. 24 h).
+const LIVE_WINDOWS = { '30m': 30 * 60e3, '1h': 3600e3, '2h': 2 * 3600e3, '4h': 4 * 3600e3, '8h': 8 * 3600e3, '12h': 12 * 3600e3, '24h': 24 * 3600e3 };
+const WINDOW_LABEL = { '30m': '30 min', '1h': '1 h', '2h': '2 h', '4h': '4 h', '8h': '8 h', '12h': '12 h', '24h': '24 h' };
+const MAX_LIVE_BARS = 1500;
 
 const THEMES = {
   dark: { bg: '#0f1420', text: '#c7d0e0', grid: '#1c2433', up: '#26a69a', down: '#ef5350', line: '#4f8cff' },
@@ -51,16 +58,22 @@ const store = {
 let theme = store.get('theme', 'dark');
 let coins = [];
 let notifyOn = store.get('notify', false);
+const panels = new Map(); // id -> Panel
+
+// Los dos paneles grandes pueden ir vinculados (misma moneda en los dos).
+const LINKED = ['hist-A', 'live-A'];
+let linkOn = store.get('link', true);
 
 // ---------- Panel ----------
 class Panel {
-  constructor(id, kind, defaults, opts = {}) {
+  constructor(id, defaults) {
     this.id = id;
-    this.linkable = opts.linkable || null;
-    this.kind = kind; // 'history' | 'live'
     this.cfg = { ...defaults, ...store.get('panel-' + id, {}) };
+    this.kind = this.cfg.kind; // 'history' | 'live'
     this.data = [];
     this.indicatorSeries = [];
+    this.lines = new Map(); // línea de precio -> título (para ocultar/mostrar)
+    this.hover = false;
     this.unsub = null;
     this.reqId = 0;
     this.buildDom();
@@ -71,48 +84,67 @@ class Panel {
 
   buildDom() {
     const c = this.cfg;
+    const live = this.kind === 'live';
     this.coinSel = h('select', { class: 'coin', title: 'Moneda', onchange: (e) => this.setCoin(e.target.value, true) });
     this.fillCoins();
 
-    const intervals = this.kind === 'live' ? LIVE_INTERVALS : HIST_INTERVALS;
-    this.intSel = h('select', { title: 'Tamaño de vela', onchange: (e) => { c.interval = e.target.value; this.save(); this.reload(); } },
+    const intervals = live ? LIVE_INTERVALS : HIST_INTERVALS;
+    this.intSel = h('select', { title: 'Tamaño de cada vela', onchange: (e) => { c.interval = e.target.value; this.save(); this.reload(); } },
       intervals.map((i) => h('option', { value: i, selected: c.interval === i }, i === 'auto' ? 'vela auto' : `vela ${i}`)));
 
-    const kids = [this.coinSel];
-    if (this.kind === 'history') {
+    const grip = h('span', { class: 'grip', title: 'Arrastra para mover este panel a otro hueco' }, '⠿');
+    grip.addEventListener('pointerdown', (e) => startPanelDrag(e, this));
+    const kids = [grip, this.coinSel];
+    if (live) {
+      this.winSel = h('select', { title: 'Periodo de estudio: cuánto tiempo hacia atrás se muestra', onchange: (e) => { c.window = e.target.value; this.save(); this.reload(); } },
+        Object.entries(WINDOW_LABEL).map(([k, l]) => h('option', { value: k, selected: c.window === k }, `últ. ${l}`)));
+      kids.push(this.winSel, this.intSel);
+      const chk = h('input', { type: 'checkbox', checked: c.levels, onchange: (e) => { c.levels = e.target.checked; this.save(); this.applyLevels(); } });
+      kids.push(h('label', { class: 'chk', title: 'Si está marcado, las líneas de máximo/mínimo y de la estrategia ORB aparecen al pasar el puntero por el gráfico' }, chk, 'Niveles'));
+    } else {
       this.rangeSel = h('select', { title: 'Periodo', onchange: (e) => { c.range = e.target.value; this.save(); this.toggleCustom(); this.reload(); } },
         Object.entries(RANGE_LABEL).map(([k, l]) => h('option', { value: k, selected: c.range === k }, l)));
       const today = new Date().toISOString().slice(0, 10);
       this.fromIn = h('input', { type: 'date', value: c.from || today, max: today, onchange: (e) => { c.from = e.target.value; this.save(); this.reload(); } });
       this.toIn = h('input', { type: 'date', value: c.to || today, max: today, onchange: (e) => { c.to = e.target.value; this.save(); this.reload(); } });
       this.customBox = h('span', { class: 'custom' }, this.fromIn, '→', this.toIn);
-      kids.push(this.rangeSel, this.customBox);
+      kids.push(this.rangeSel, this.customBox, this.intSel);
     }
-    kids.push(this.intSel);
-
-    this.typeBtn = h('button', { class: 'tog', title: 'Velas o líneas', onclick: () => { c.type = c.type === 'candles' ? 'line' : 'candles'; this.save(); this.rebuildSeries(); } });
-    const toggle = (key, label, title) => {
-      const b = h('button', { class: 'tog' + (c[key] ? ' on' : ''), title, onclick: () => {
-        c[key] = !c[key]; b.classList.toggle('on', c[key]); this.save();
-        if (key === 'orb') this.refreshORB(); else this.renderIndicators();
-      } }, label);
-      return b;
-    };
-    kids.push(this.typeBtn, toggle('ema', 'EMA', 'Medias móviles exponenciales 20 y 50'), toggle('rsi', 'RSI', 'Índice de fuerza relativa (14)'));
-    if (this.kind === 'live') kids.push(toggle('orb', 'ORB', 'Estrategia apertura EEUU (primera hora)'));
-    if (this.linkable) kids.push(this.linkable);
+    if (this.id === LINKED[0]) {
+      kids.push(h('label', { class: 'chk link', title: 'Misma moneda en los dos paneles grandes' },
+        h('input', { type: 'checkbox', checked: linkOn, onchange: (e) => setLink(e.target.checked) }), '🔗'));
+    }
+    kids.push(h('span', { class: 'spacer' }), this.buildMenu(),
+      h('button', { class: 'icon', title: 'Ampliar / reducir este panel', onclick: () => this.root.classList.toggle('maxed') }, '⤢'));
 
     this.titleEl = h('div', { class: 'ptitle' });
     this.statsEl = h('div', { class: 'pstats' });
     this.chartEl = h('div', { class: 'chart' });
     this.infoEl = h('div', { class: 'info hidden' });
-    this.signalEl = this.kind === 'live' ? h('div', { class: 'signal hidden' }) : null;
+    this.chartWrap = h('div', { class: 'chartwrap', onpointerleave: () => this.setHover(false) }, this.chartEl, this.infoEl);
+    this.signalEl = live ? h('div', { class: 'signal hidden' }) : null;
     this.root = h('section', { class: `panel ${this.kind}`, id: this.id },
       h('header', {}, h('div', { class: 'controls' }, kids), h('div', { class: 'phead' }, this.titleEl, this.statsEl)),
-      h('div', { class: 'chartwrap' }, this.chartEl, this.infoEl),
-      this.signalEl);
-    this.updateTypeBtn();
+      this.chartWrap, this.signalEl);
     this.toggleCustom();
+  }
+
+  // Menú ⚙ con las opciones menos usadas, para no llenar la cabecera de botones.
+  buildMenu() {
+    const c = this.cfg;
+    const check = (key, label, after) => h('label', { class: 'mitem' },
+      h('input', { type: 'checkbox', checked: c[key], onchange: (e) => { c[key] = e.target.checked; this.save(); after(); } }), label);
+    const body = h('div', { class: 'menu-body' },
+      h('label', { class: 'mitem' }, 'Gráfico ', h('select', { onchange: (e) => { c.type = e.target.value; this.save(); this.rebuildSeries(); } },
+        h('option', { value: 'candles', selected: c.type === 'candles' }, 'Velas'),
+        h('option', { value: 'line', selected: c.type === 'line' }, 'Línea'))),
+      check('ema', 'Medias EMA 20 y 50', () => this.renderIndicators()),
+      check('rsi', 'RSI 14 (fuerza)', () => this.renderIndicators()),
+      this.kind === 'live' ? check('orb', 'Estrategia apertura EEUU (ORB)', () => this.refreshORB()) : null,
+      h('label', { class: 'mitem' }, 'Panel ', h('select', { onchange: (e) => switchKind(this, e.target.value) },
+        h('option', { value: 'live', selected: this.kind === 'live' }, 'En vivo'),
+        h('option', { value: 'history', selected: this.kind === 'history' }, 'Histórico'))));
+    return h('details', { class: 'menu' }, h('summary', { class: 'icon', title: 'Opciones del panel' }, '⚙'), body);
   }
 
   fillCoins() {
@@ -122,7 +154,6 @@ class Panel {
   }
 
   toggleCustom() { if (this.customBox) this.customBox.style.display = this.cfg.range === 'custom' ? '' : 'none'; }
-  updateTypeBtn() { this.typeBtn.textContent = this.cfg.type === 'candles' ? '🕯 Velas' : '📈 Línea'; }
 
   buildChart() {
     const t = THEMES[theme];
@@ -138,6 +169,15 @@ class Panel {
     this.chart.priceScale('vol').applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
     this.rebuildSeries(false);
     this.chart.subscribeClick((p) => this.onClick(p));
+    this.chart.subscribeCrosshairMove((p) => this.setHover(!!p.point));
+  }
+
+  destroy() {
+    this.reqId++;
+    this.unsub?.();
+    clearTimeout(this.orbTimer);
+    this.chart.remove();
+    this.root.remove();
   }
 
   applyTheme() {
@@ -151,11 +191,11 @@ class Panel {
     if (this.series) { this.markers?.detach?.(); this.chart.removeSeries(this.series); }
     this.maxLine = this.minLine = this.extKey = null;
     this.orbLines = [];
+    this.lines.clear();
     this.series = this.cfg.type === 'candles'
       ? this.chart.addSeries(CandlestickSeries, { priceFormat: PF, upColor: t.up, downColor: t.down, borderVisible: false, wickUpColor: t.up, wickDownColor: t.down })
       : this.chart.addSeries(LineSeries, { priceFormat: PF, color: t.line, lineWidth: 2 });
     this.markers = createSeriesMarkers(this.series, []);
-    this.updateTypeBtn();
     if (render) {
       this.render(false);
       if (this.kind === 'live' && this.cfg.orb) this.refreshORB();
@@ -167,16 +207,53 @@ class Panel {
     this.cfg.coin = sym; this.save();
     this.coinSel.value = sym;
     this.reload();
-    if (fromUser && this.partner && (!this.linkable || $('input', this.linkable).checked)) this.partner.setCoin(sym, false);
+    if (fromUser && linkOn && LINKED.includes(this.id)) {
+      panels.get(LINKED.find((x) => x !== this.id))?.setCoin(sym, false);
+    }
+  }
+
+  // ----- niveles (máx/mín, ORB): en vivo solo se ven al pasar el puntero si «Niveles» está marcado -----
+  levelsVisible() { return this.kind === 'history' || (this.cfg.levels && this.hover); }
+
+  addLine(opts) {
+    const on = this.levelsVisible();
+    const line = this.series.createPriceLine({ ...opts, lineVisible: on, axisLabelVisible: on, title: on ? opts.title : '' });
+    this.lines.set(line, opts.title);
+    return line;
+  }
+  removeLine(line) { if (!line) return; this.series.removePriceLine(line); this.lines.delete(line); }
+
+  setHover(v) {
+    if (v === this.hover) return;
+    this.hover = v;
+    if (this.kind === 'live') this.applyLevels();
+  }
+
+  applyLevels() {
+    const on = this.levelsVisible();
+    if (on === this.levelsShown) return;
+    this.levelsShown = on;
+    for (const [line, title] of this.lines) line.applyOptions({ lineVisible: on, axisLabelVisible: on, title: on ? title : '' });
+    this.updateMarkers();
+    this.signalEl?.classList.toggle('expanded', on);
   }
 
   // ----- datos -----
+  // En vivo: intervalo de vela real, más grueso si el elegido daría demasiadas velas para la ventana.
+  liveInterval() {
+    const win = LIVE_WINDOWS[this.cfg.window];
+    let i = LIVE_INTERVALS.indexOf(this.cfg.interval);
+    while (i < LIVE_INTERVALS.length - 1 && win / INTERVAL_MS[LIVE_INTERVALS[i]] > MAX_LIVE_BARS) i++;
+    return LIVE_INTERVALS[i];
+  }
+
   async reload(silent = false) {
     const id = ++this.reqId;
     this.unsub?.(); this.unsub = null;
     if (!silent) this.hideInfo();
-    this.chart.applyOptions({ timeScale: { secondsVisible: this.cfg.interval === '1s' } });
-    if (!silent) this.titleEl.textContent = `${this.cfg.coin}/USDT · cargando…`;
+    this.effInterval = this.kind === 'live' ? this.liveInterval() : this.cfg.interval;
+    this.chart.applyOptions({ timeScale: { secondsVisible: this.effInterval === '1s' } });
+    if (!silent) { this.titleEl.textContent = `${this.cfg.coin}/USDT · cargando…`; this.statsEl.textContent = ''; this.ticker = null; }
     try {
       if (this.kind === 'history') {
         let start, end = Date.now();
@@ -194,12 +271,12 @@ class Panel {
         this.data = data;
         this.render(!silent);
       } else {
-        this.effInterval = this.cfg.interval;
-        const data = await fetchKlines(this.cfg.coin, this.cfg.interval, { limit: 500 });
+        const start = Date.now() - LIVE_WINDOWS[this.cfg.window];
+        const data = await fetchKlines(this.cfg.coin, this.effInterval, { start: Math.floor(start / INTERVAL_MS[this.effInterval]) * INTERVAL_MS[this.effInterval], max: MAX_LIVE_BARS + 10 });
         if (id !== this.reqId) return;
         this.data = data;
         this.render(true);
-        this.unsub = subscribeLive(this.cfg.coin, this.cfg.interval, {
+        this.unsub = subscribeLive(this.cfg.coin, this.effInterval, {
           onKline: (k, closed) => this.onLive(k, closed),
           onTicker: (tk) => this.onTicker(tk),
           onStatus: (s) => this.root.classList.toggle('stale', s !== 'live'),
@@ -245,7 +322,7 @@ class Panel {
       r.setData(toLine(this.rsi14));
       [70, 30].forEach((p) => r.createPriceLine({ price: p, color: '#888', lineStyle: LineStyle.Dashed, lineWidth: 1, axisLabelVisible: false }));
       this.indicatorSeries.push(r);
-      this.chart.panes()[1]?.setHeight(80);
+      this.chart.panes()[1]?.setHeight(70);
     }
   }
 
@@ -254,31 +331,32 @@ class Panel {
     if (!d.length) return;
     let hi = 0, lo = 0;
     d.forEach((c, i) => { if (c.high > d[hi].high) hi = i; if (c.low < d[lo].low) lo = i; });
-    const key = `${d[hi].high}|${d[lo].low}|${this.cfg.type}`;
+    this.extremes = { hi: d[hi], lo: d[lo] };
+    const key = `${d[hi].high}|${d[lo].low}|${d[hi].t}|${d[lo].t}`;
     if (key === this.extKey) return;
     this.extKey = key;
-    this.maxLine && this.series.removePriceLine(this.maxLine);
-    this.minLine && this.series.removePriceLine(this.minLine);
-    this.maxLine = this.series.createPriceLine({ price: d[hi].high, color: '#26a69a', lineWidth: 1, lineStyle: LineStyle.Dashed, title: 'Máx' });
-    this.minLine = this.series.createPriceLine({ price: d[lo].low, color: '#ef5350', lineWidth: 1, lineStyle: LineStyle.Dashed, title: 'Mín' });
-    this.extremes = { hi: d[hi], lo: d[lo] };
+    this.removeLine(this.maxLine); this.removeLine(this.minLine);
+    this.maxLine = this.addLine({ price: d[hi].high, color: '#26a69a', lineWidth: 1, lineStyle: LineStyle.Dashed, title: 'Máx' });
+    this.minLine = this.addLine({ price: d[lo].low, color: '#ef5350', lineWidth: 1, lineStyle: LineStyle.Dashed, title: 'Mín' });
     this.updateMarkers();
   }
 
   updateMarkers() {
     const ms = [];
-    if (this.extremes) {
-      ms.push({ time: toChartTime(this.extremes.hi.t), position: 'aboveBar', color: '#26a69a', shape: 'arrowDown', text: 'Máx' });
-      ms.push({ time: toChartTime(this.extremes.lo.t), position: 'belowBar', color: '#ef5350', shape: 'arrowUp', text: 'Mín' });
-    }
-    if (this.cfg.orb && this.orb?.events?.length && this.data.length) {
-      const first = this.data[0].t;
-      const step = INTERVAL_MS[this.effInterval] || 60e3;
-      for (const ev of this.orb.events) {
-        if (ev.t < first) continue;
-        const snap = Math.floor((ev.t - 1) / step) * step; // vela que contiene el evento
-        const colors = { entry: '#2ecc71', t1: '#f1c40f', t2: '#f1c40f', stop: '#e74c3c', bear: '#e74c3c' };
-        ms.push({ time: toChartTime(snap), position: ev.type === 'entry' ? 'belowBar' : 'aboveBar', color: colors[ev.type], shape: ev.type === 'entry' ? 'arrowUp' : 'arrowDown', text: ev.text });
+    if (this.levelsVisible()) {
+      if (this.extremes) {
+        ms.push({ time: toChartTime(this.extremes.hi.t), position: 'aboveBar', color: '#26a69a', shape: 'arrowDown', text: 'Máx' });
+        ms.push({ time: toChartTime(this.extremes.lo.t), position: 'belowBar', color: '#ef5350', shape: 'arrowUp', text: 'Mín' });
+      }
+      if (this.cfg.orb && this.orb?.events?.length && this.data.length) {
+        const first = this.data[0].t;
+        const step = INTERVAL_MS[this.effInterval] || 60e3;
+        for (const ev of this.orb.events) {
+          if (ev.t < first) continue;
+          const snap = Math.floor((ev.t - 1) / step) * step; // vela que contiene el evento
+          const colors = { entry: '#2ecc71', t1: '#f1c40f', t2: '#f1c40f', stop: '#e74c3c', bear: '#e74c3c' };
+          ms.push({ time: toChartTime(snap), position: ev.type === 'entry' ? 'belowBar' : 'aboveBar', color: colors[ev.type], shape: ev.type === 'entry' ? 'arrowUp' : 'arrowDown', text: ev.text });
+        }
       }
     }
     ms.sort((a, b) => a.time - b.time);
@@ -294,8 +372,8 @@ class Panel {
     if (this.kind === 'history') {
       this.titleEl.innerHTML = `<b>${this.cfg.coin}/USDT</b> histórico · ${fmtDate(first.t, false)} → ${fmtDate(last.closeT, false)} <span class="muted">(vela ${this.effInterval})</span>`;
       this.statsEl.innerHTML = `Var. periodo <b class="${ch >= 0 ? 'up' : 'down'}">${fmtPct(ch)}</b> · Máx <b class="up">${fmtPrice(this.extremes.hi.high)}</b> · Mín <b class="down">${fmtPrice(this.extremes.lo.low)}</b>`;
-    } else if (!this.ticker) {
-      this.titleEl.innerHTML = `<b>${this.cfg.coin}/USDT</b> en vivo <span class="dot"></span> <span class="big">${fmtPrice(last.close)}</span>`;
+    } else {
+      this.renderTicker(last.close);
     }
   }
 
@@ -303,10 +381,18 @@ class Panel {
     const d = this.data;
     const t = THEMES[theme];
     const last = d[d.length - 1];
+    let isNew = false;
     if (last && last.t === k.t) d[d.length - 1] = k;
-    else if (!last || k.t > last.t) { d.push(k); if (d.length > 1500) d.shift(); this.timeIndex.set(toChartTime(k.t), d.length - 1); }
+    else if (!last || k.t > last.t) { d.push(k); isNew = true; }
     else return;
-    if (d.length > 1500) this.timeIndex = new Map(d.map((c, i) => [toChartTime(c.t), i]));
+    if (isNew) {
+      // la ventana de estudio avanza: se descartan las velas que se salen por la izquierda
+      const cutoff = Date.now() - LIVE_WINDOWS[this.cfg.window];
+      let trimmed = false;
+      while (d.length > 1 && d[0].closeT < cutoff) { d.shift(); trimmed = true; }
+      if (trimmed) { this.render(false); this.maybeRefreshORB(); return; }
+      this.timeIndex.set(toChartTime(k.t), d.length - 1);
+    }
     const time = toChartTime(k.t);
     this.series.update(this.cfg.type === 'candles' ? { time, open: k.open, high: k.high, low: k.low, close: k.close } : { time, value: k.close });
     this.vol.update({ time, value: k.volume, color: (k.close >= k.open ? t.up : t.down) + '55' });
@@ -315,8 +401,7 @@ class Panel {
       this.renderIndicators();
       if (this.effInterval !== '1s' || Date.now() - (this.lastOrbCheck || 0) > 60e3) this.maybeRefreshORB();
     }
-    if (this.ticker) this.renderTicker(k.close);
-    else this.updateTitle();
+    this.renderTicker(k.close);
   }
 
   onTicker(tk) { this.ticker = tk; this.renderTicker(tk.last); }
@@ -326,8 +411,11 @@ class Panel {
     const prev = this.lastPrice;
     this.lastPrice = price;
     const cls = prev == null ? '' : price > prev ? 'flash-up' : price < prev ? 'flash-down' : '';
-    this.titleEl.innerHTML = `<b>${this.cfg.coin}/USDT</b> en vivo <span class="dot"></span> <span class="big ${cls}">${fmtPrice(price)}</span> <b class="${tk.changePct >= 0 ? 'up' : 'down'}">${fmtPct(tk.changePct)}</b> <span class="muted">24h</span>`;
-    this.statsEl.innerHTML = `24h Máx <b class="up">${fmtPrice(tk.high)}</b> · Mín <b class="down">${fmtPrice(tk.low)}</b> · Vol ${fmtVol(tk.volume)} $ · Gráfico Máx <b class="up">${fmtPrice(this.extremes?.hi.high)}</b> Mín <b class="down">${fmtPrice(this.extremes?.lo.low)}</b>`;
+    const pct = tk ? ` <b class="${tk.changePct >= 0 ? 'up' : 'down'}">${fmtPct(tk.changePct)}</b> <span class="muted">24h</span>` : '';
+    this.titleEl.innerHTML = `<b>${this.cfg.coin}/USDT</b> <span class="dot" title="En vivo"></span> <span class="big ${cls}">${fmtPrice(price)}</span>${pct}`;
+    const ex = this.extremes;
+    const adj = this.effInterval !== this.cfg.interval ? ` <span class="muted" title="Con vela ${this.cfg.interval} saldrían demasiadas velas para este periodo">(vela ${this.effInterval})</span>` : '';
+    this.statsEl.innerHTML = `Desde ${this.data.length ? fmtSince(this.data[0].t) : '-'}: Máx <b class="up">${fmtPrice(ex?.hi.high)}</b> · Mín <b class="down">${fmtPrice(ex?.lo.low)}</b>${tk ? ` · Vol 24h ${fmtVol(tk.volume)} $` : ''}${adj}`;
   }
 
   // ----- ORB y señales -----
@@ -337,16 +425,19 @@ class Panel {
     if (this.kind !== 'live') return;
     this.lastOrbCheck = Date.now();
     clearTimeout(this.orbTimer);
-    this.orbLines?.forEach((l) => this.series.removePriceLine(l));
+    this.orbLines?.forEach((l) => this.removeLine(l));
     this.orbLines = [];
     if (!this.cfg.orb) { this.orb = null; this.signalEl.classList.add('hidden'); this.updateMarkers(); return; }
     const sym = this.cfg.coin;
+    const req = this.reqId;
     try {
       const [orb, h1] = await Promise.all([computeORB(sym), fetchKlines(sym, '1h', { limit: 250 })]);
-      if (sym !== this.cfg.coin || !this.cfg.orb) return;
+      if (req !== this.reqId || !this.cfg.orb) return;
+      this.orbLines.forEach((l) => this.removeLine(l));
+      this.orbLines = [];
       this.orb = orb;
       const L = orb?.levels || {};
-      const add = (price, color, title, style = LineStyle.Solid) => price != null && this.orbLines.push(this.series.createPriceLine({ price, color, lineWidth: 2, lineStyle: style, title }));
+      const add = (price, color, title, style = LineStyle.Solid) => price != null && this.orbLines.push(this.addLine({ price, color, lineWidth: 2, lineStyle: style, title }));
       add(L.orHigh, '#2ecc71', 'ORB máx · COMPRA si cierra encima');
       add(L.orLow, '#e74c3c', 'ORB mín · no comprar debajo');
       if (L.entry != null) {
@@ -364,10 +455,11 @@ class Panel {
       let note = '';
       if (orb?.status.code === 'long' && !trendUp) note = '<br>⚠️ La ruptura va contra la tendencia de 1h: señal más débil.';
       if (orb?.status.code === 'waiting' && trendUp) note = '<br>✔️ Tendencia de 1h a favor de una ruptura alcista.';
-      const nyOpen = orb ? new Date(orb.session.open).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' }) : '';
-      this.signalEl.innerHTML = `<div><b>Estrategia apertura EEUU (ORB 60 min)</b> <span class="muted">· apertura ${nyOpen} hora local</span></div>
-        <div class="sig-${orb?.status.code}">${orb?.status.text || 'Sin datos'}</div><div class="muted">${ctx}${note}</div>
-        <div class="disc">Educativo. No es asesoramiento financiero; ninguna estrategia garantiza beneficios.</div>`;
+      const nyOpen = orb ? fmtHour(orb.session.open) : '';
+      // Siempre se ve una línea corta; el detalle solo con «Niveles» y el puntero encima.
+      this.signalEl.innerHTML = `<div class="sig-${orb?.status.code}"><span class="muted">ORB:</span> ${orb?.status.text || 'Sin datos'}</div>
+        <div class="more"><div class="muted">Apertura EEUU ${nyOpen} hora local · ${ctx}${note}</div>
+        <div class="disc">Educativo. No es asesoramiento financiero; ninguna estrategia garantiza beneficios.</div></div>`;
       this.signalEl.classList.remove('hidden');
       const code = orb?.status.code;
       if (this.prevOrbCode && code !== this.prevOrbCode && ['long', 't1', 'done_t2', 'stopped', 'bearish'].includes(code)) notify(`${sym}: ${orb.status.text}`);
@@ -407,6 +499,140 @@ class Panel {
   hideInfo() { this.infoEl.classList.add('hidden'); }
 }
 
+// ---------- paneles: valores por defecto, cambio de tipo y vínculo ----------
+const BASE = { type: 'candles', ema: false, rsi: false, orb: false, levels: true };
+const KIND_DEFAULTS = {
+  history: { kind: 'history', range: '1M', interval: 'auto' },
+  live: { kind: 'live', interval: '1m', window: '4h' },
+};
+const PANEL_DEFAULTS = {
+  'hist-A': { ...BASE, ...KIND_DEFAULTS.history, coin: 'BTC', ema: true },
+  'live-A': { ...BASE, ...KIND_DEFAULTS.live, coin: 'BTC', orb: true },
+  c1: { ...BASE, ...KIND_DEFAULTS.live, coin: 'ETH' },
+  c2: { ...BASE, ...KIND_DEFAULTS.live, coin: 'SOL' },
+  c3: { ...BASE, ...KIND_DEFAULTS.live, coin: 'XRP' },
+};
+
+function makePanel(id) {
+  const p = new Panel(id, PANEL_DEFAULTS[id]);
+  panels.set(id, p);
+  return p;
+}
+
+function switchKind(panel, kind) {
+  if (panel.kind === kind) return;
+  const cfg = { ...panel.cfg, ...KIND_DEFAULTS[kind] };
+  store.set('panel-' + panel.id, cfg);
+  const slot = panel.root.parentElement;
+  panel.destroy();
+  const p = makePanel(panel.id);
+  slot.append(p.root);
+  p.reload();
+}
+
+function setLink(on) {
+  linkOn = on; store.set('link', on);
+  LINKED.forEach((id) => { const i = $('.link input', panels.get(id)?.root); if (i) i.checked = on; });
+  if (on) {
+    const [a, b] = LINKED.map((id) => panels.get(id));
+    b?.setCoin(a.cfg.coin, false);
+  }
+}
+
+// ---------- disposición: arrastrar paneles y cambiar tamaños ----------
+const DEFAULT_LAYOUT = { order: ['hist-A', 'live-A', 'c1', 'c2', 'c3'], rows: [3, 2], top: [1, 1], bottom: [1, 1, 1] };
+let layout = { ...DEFAULT_LAYOUT, ...store.get('layout', {}) };
+if (!Array.isArray(layout.order) || [...layout.order].sort().join() !== [...DEFAULT_LAYOUT.order].sort().join()) layout = { ...DEFAULT_LAYOUT };
+const saveLayout = () => store.set('layout', layout);
+
+let slots = [];
+let rowEls = [];
+
+function buildGrid() {
+  const grid = h('main', { class: 'grid' });
+  slots = layout.order.map((_, i) => h('div', { class: 'slot', 'data-slot': i }));
+  const top = h('div', { class: 'row top' });
+  const bottom = h('div', { class: 'row bottom' });
+  rowEls = [top, bottom];
+  const fill = (row, idx, key) => idx.forEach((s, j) => {
+    if (j) row.append(gutter('v', row, j - 1, key));
+    slots[s].style.flexGrow = layout[key][j];
+    row.append(slots[s]);
+  });
+  fill(top, [0, 1], 'top');
+  fill(bottom, [2, 3, 4], 'bottom');
+  top.style.flexGrow = layout.rows[0]; bottom.style.flexGrow = layout.rows[1];
+  grid.append(top, gutter('h', grid, 0, 'rows'), bottom);
+  return grid;
+}
+
+// Separador que se arrastra para repartir el espacio entre dos vecinos.
+function gutter(dir, container, i, key) {
+  const g = h('div', { class: `gutter ${dir}`, title: 'Arrastra para cambiar el tamaño' });
+  g.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    g.setPointerCapture(e.pointerId);
+    const items = key === 'rows' ? rowEls : [...container.querySelectorAll(':scope > .slot')];
+    const a = items[i], b = items[i + 1];
+    const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+    const horiz = dir === 'v';
+    const startPos = horiz ? e.clientX : e.clientY;
+    const sizeA = horiz ? ra.width : ra.height, total = sizeA + (horiz ? rb.width : rb.height);
+    const growTotal = layout[key][i] + layout[key][i + 1];
+    document.body.classList.add(horiz ? 'resizing-x' : 'resizing-y');
+    const move = (ev) => {
+      const d = (horiz ? ev.clientX : ev.clientY) - startPos;
+      const frac = Math.min(0.85, Math.max(0.15, (sizeA + d) / total));
+      layout[key][i] = +(growTotal * frac).toFixed(3);
+      layout[key][i + 1] = +(growTotal * (1 - frac)).toFixed(3);
+      a.style.flexGrow = layout[key][i]; b.style.flexGrow = layout[key][i + 1];
+    };
+    const up = () => {
+      g.removeEventListener('pointermove', move); g.removeEventListener('pointerup', up); g.removeEventListener('pointercancel', up);
+      document.body.classList.remove('resizing-x', 'resizing-y');
+      saveLayout();
+    };
+    g.addEventListener('pointermove', move); g.addEventListener('pointerup', up); g.addEventListener('pointercancel', up);
+  });
+  return g;
+}
+
+// Arrastrar el asa ⠿ de un panel y soltarlo sobre otro: se intercambian.
+function startPanelDrag(e, panel) {
+  e.preventDefault();
+  const grip = e.currentTarget;
+  grip.setPointerCapture(e.pointerId);
+  const from = panel.root.parentElement;
+  const ghost = h('div', { class: 'drag-ghost' }, `${panel.cfg.coin} · ${panel.kind === 'live' ? 'en vivo' : 'histórico'}`);
+  document.body.append(ghost);
+  document.body.classList.add('dragging');
+  from.classList.add('drag-from');
+  let target = null;
+  const move = (ev) => {
+    ghost.style.transform = `translate(${ev.clientX + 12}px, ${ev.clientY + 12}px)`;
+    const el = document.elementFromPoint(ev.clientX, ev.clientY)?.closest('.slot');
+    if (el !== target) { target?.classList.remove('drop-target'); target = el && el !== from ? el : null; target?.classList.add('drop-target'); }
+  };
+  const up = () => {
+    grip.removeEventListener('pointermove', move); grip.removeEventListener('pointerup', up); grip.removeEventListener('pointercancel', up);
+    ghost.remove();
+    document.body.classList.remove('dragging');
+    from.classList.remove('drag-from');
+    if (target) {
+      target.classList.remove('drop-target');
+      const other = target.firstElementChild;
+      target.append(panel.root);
+      if (other) from.append(other);
+      layout.order = slots.map((s) => s.firstElementChild?.id);
+      saveLayout();
+      // el gráfico cambia de tamaño: reencuadrar
+      setTimeout(() => panels.forEach((p) => p.chart.timeScale().fitContent()), 50);
+    }
+  };
+  move(e);
+  grip.addEventListener('pointermove', move); grip.addEventListener('pointerup', up); grip.addEventListener('pointercancel', up);
+}
+
 // ---------- avisos ----------
 function toast(msg) {
   const t = h('div', { class: 'toast' }, msg);
@@ -432,33 +658,29 @@ async function main() {
     theme = theme === 'dark' ? 'light' : 'dark'; store.set('theme', theme);
     document.documentElement.dataset.theme = theme; panels.forEach((p) => p.applyTheme());
   } }, '🌓');
+  const resetBtn = h('button', { class: 'tog', title: 'Volver a colocar los paneles y tamaños como al principio', onclick: () => {
+    store.set('layout', DEFAULT_LAYOUT); location.reload();
+  } }, '↺ Disposición');
   document.documentElement.dataset.theme = theme;
   app.append(h('div', { class: 'topbar' },
-    h('div', { class: 'brand' }, '₿ Escritorio Cripto ', h('span', { class: 'muted' }, 'estudio · top 30 por capitalización')),
-    h('div', { class: 'tb-right' }, notifBtn, themeBtn)));
+    h('div', { class: 'brand' }, '₿ Escritorio Cripto ', h('span', { class: 'muted' }, 'arrastra ⠿ para mover paneles · ⚙ opciones')),
+    h('div', { class: 'tb-right' }, resetBtn, notifBtn, themeBtn)));
 
-  const grid = h('main', { class: 'grid' });
+  const grid = buildGrid();
   app.append(grid, h('footer', {}, 'Datos: Binance (público) y CoinGecko. Herramienta educativa: no es asesoramiento financiero; invertir en cripto conlleva riesgo de pérdida total.'));
 
-  const mkLink = () => h('label', { class: 'link', title: 'Vincular moneda con el panel de la derecha' }, h('input', { type: 'checkbox', checked: true }), '🔗');
-  const base = { type: 'candles', ema: false, rsi: false, orb: false };
-  const panels = [];
-  const rows = [['A', 'BTC'], ['B', 'ETH']];
-  for (const [row, coin] of rows) {
-    const hist = new Panel(`hist-${row}`, 'history', { ...base, coin, range: '1M', interval: 'auto', ema: true }, { linkable: mkLink() });
-    const live = new Panel(`live-${row}`, 'live', { ...base, coin, interval: '1m', orb: row === 'A' });
-    hist.partner = live;
-    live.partner = { setCoin: (s) => { if ($('input', hist.linkable).checked) hist.setCoin(s, false); } };
-    panels.push(hist, live);
-  }
-  panels.forEach((p) => grid.append(p.root));
+  layout.order.forEach((id, i) => slots[i].append(makePanel(id).root));
+  document.addEventListener('click', (e) => {
+    document.querySelectorAll('details.menu[open]').forEach((d) => { if (!d.contains(e.target)) d.open = false; });
+  });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') document.querySelectorAll('.panel.maxed').forEach((p) => p.classList.remove('maxed')); });
 
   coins = await loadTopCoins(30).catch(() => []);
   panels.forEach((p) => p.fillCoins());
   panels.forEach((p) => p.reload());
 
   // refresco del histórico cada 5 minutos (la última vela cambia), sin mover la vista
-  setInterval(() => panels.filter((p) => p.kind === 'history' && p.cfg.range !== 'custom' && !document.hidden).forEach((p) => p.reload(true)), 5 * 60e3);
+  setInterval(() => [...panels.values()].filter((p) => p.kind === 'history' && p.cfg.range !== 'custom' && !document.hidden).forEach((p) => p.reload(true)), 5 * 60e3);
 }
 
 main();
