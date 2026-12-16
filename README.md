@@ -11,17 +11,23 @@ solo copia al dólar o a otra moneda).
 
 | Panel | Contenido |
 |---|---|
-| Arriba izquierda | Histórico de la moneda A en el periodo elegido (1 día … todo, o fechas a medida) |
-| Arriba derecha | Moneda A **en directo** (WebSocket, se actualiza al instante; velas de 1s a 15m) |
-| Abajo izquierda / derecha | Lo mismo para una moneda B, para comparar |
+| Arriba izquierda | Histórico de la moneda principal en el periodo elegido (1 día … todo, o fechas a medida) |
+| Arriba derecha | Moneda principal **en directo** (WebSocket; velas de 1s a 15m) con **periodo de estudio** de 30 min a 24 h hacia atrás |
+| Abajo (3 paneles) | Tres monedas distintas, en directo por defecto (cada uno se puede pasar a histórico en ⚙) |
 
-En cada panel: selector de moneda (top 30), periodo / tamaño de vela, **velas o línea**,
-**líneas de máximo y mínimo** del periodo, EMA 20/50, RSI 14 y, al **pinchar una vela**,
-una ficha con apertura, máximo, mínimo, cierre, variación, amplitud, volumen y tendencia.
-El 🔗 vincula la moneda del histórico con la del directo de su fila.
+**Disposición**: arrastra el asa ⠿ de un panel y suéltalo sobre otro para intercambiarlos;
+arrastra las rayitas entre paneles para cambiar su tamaño; ⤢ amplía un panel a toda la
+pantalla (Esc para volver). Se guarda en el dispositivo; «↺ Disposición» la restablece.
 
-En los paneles en directo, el botón **ORB** dibuja la estrategia de la primera hora de
-Wall Street (ver abajo) con aviso en pantalla y notificación del navegador (🔔).
+En cada panel: selector de moneda (top 30), periodo / tamaño de vela y, en ⚙, **velas o
+línea**, EMA 20/50, RSI 14, estrategia ORB y tipo de panel (en vivo / histórico). Al
+**pinchar una vela** sale una ficha con apertura, máximo, mínimo, cierre, variación,
+amplitud, volumen y tendencia. El 🔗 vincula la moneda de los dos paneles grandes.
+
+En los paneles en vivo, las **líneas de máximo/mínimo y de la estrategia ORB** (con sus
+textos) solo aparecen **al pasar el puntero por el gráfico** (en el móvil, al mantener el
+dedo), y solo si la casilla **Niveles** está marcada. La cabecera muestra siempre el
+máximo y mínimo del periodo de estudio.
 
 ## Pila tecnológica (todo gratis, sin claves)
 
