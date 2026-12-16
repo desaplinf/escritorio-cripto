@@ -12,7 +12,8 @@ solo copia al dólar o a otra moneda).
 | Panel | Contenido |
 |---|---|
 | Arriba izquierda | Histórico de la moneda principal en el periodo elegido (1 día … todo, o fechas a medida) |
-| Arriba derecha | Moneda principal **en directo** (WebSocket; velas de 1s a 15m) con **periodo de estudio** de 30 min a 24 h hacia atrás |
+| Arriba centro | Moneda principal **en directo** (WebSocket; velas de 1s a 15m) con **periodo de estudio** de 30 min a 24 h hacia atrás |
+| Arriba derecha | **Pronóstico** experimental de la próxima 15 min … 24 h, con las predicciones pasadas frente a lo que pasó de verdad |
 | Abajo (3 paneles) | Tres monedas distintas, en directo por defecto (cada uno se puede pasar a histórico en ⚙) |
 
 **Disposición**: arrastra el asa ⠿ de un panel y suéltalo sobre otro para intercambiarlos;
@@ -28,6 +29,18 @@ En los paneles en vivo, las **líneas de máximo/mínimo y de la estrategia ORB*
 textos) solo aparecen **al pasar el puntero por el gráfico** (en el móvil, al mantener el
 dedo), y solo si la casilla **Niveles** está marcada. La cabecera muestra siempre el
 máximo y mínimo del periodo de estudio.
+
+## Pronóstico por situaciones parecidas (experimental)
+
+1. Se carga el historial de la moneda (hasta 40.000 velas: vela de 1m, 5m, 15m o 1h según el horizonte).
+2. Se toma la forma de las últimas velas (24–60) y se buscan las **25 situaciones más parecidas**
+   del historial (forma normalizada por volatilidad, sin solaparse).
+3. Lo que pasó después en esos casos, ajustado a la volatilidad actual, da la **mediana**
+   (línea naranja gruesa) y la **zona probable** (percentiles 20–80, punteada).
+4. Para medir el acierto, cada uno de los últimos 60 periodos se pronostica **solo con datos
+   anteriores** a él (líneas naranjas discontinuas; ● verde si acertó subida/bajada, ● rojo si no).
+   El error medio se compara con el de decir «no cambia»: si no es menor, el pronóstico no aporta.
+5. Las predicciones hechas con la app abierta se guardan en el dispositivo y cuentan como «en vivo».
 
 ## Pila tecnológica (todo gratis, sin claves)
 

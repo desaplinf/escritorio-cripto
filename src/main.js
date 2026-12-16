@@ -5,6 +5,7 @@ import './style.css';
 import { loadTopCoins, fetchKlines, subscribeLive, autoInterval, INTERVAL_MS } from './data.js';
 import { ema, rsi, describeTrend } from './indicators.js';
 import { computeORB } from './orb.js';
+import { prepare, analogForecast, score } from './predict.js';
 
 // ---------- utilidades ----------
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -23,7 +24,7 @@ const fmtPrice = (v) => (v == null || isNaN(v) ? '-' : v.toLocaleString('es-ES',
   minimumFractionDigits: v >= 1000 ? 2 : v >= 1 ? 3 : 6, maximumFractionDigits: v >= 1000 ? 2 : v >= 1 ? 4 : 8,
 }));
 const PF = { type: 'custom', formatter: (v) => fmtPrice(v), minMove: 1e-8 };
-const fmtPct = (v) => `${v >= 0 ? '+' : ''}${v.toFixed(2)} %`;
+const fmtPct = (v) => `${v >= 0 ? '+' : ''}${v.toFixed(2).replace('.', ',')} %`;
 const fmtVol = (v) => Intl.NumberFormat('es-ES', { notation: 'compact', maximumFractionDigits: 2 }).format(v);
 // lightweight-charts dibuja en UTC; desplazamos para ver la hora local del dispositivo.
 const toChartTime = (ms) => Math.floor(ms / 1000) - new Date(ms).getTimezoneOffset() * 60;
@@ -499,6 +500,249 @@ class Panel {
   hideInfo() { this.infoEl.classList.add('hidden'); }
 }
 
+// ---------- Panel de pronóstico ----------
+const HORIZONS = {
+  '15m': { ms: 15 * 60e3, iv: '1m', label: '15 min' }, '30m': { ms: 30 * 60e3, iv: '1m', label: '30 min' },
+  '1h': { ms: 3600e3, iv: '5m', label: '1 hora' }, '2h': { ms: 2 * 3600e3, iv: '5m', label: '2 horas' },
+  '4h': { ms: 4 * 3600e3, iv: '15m', label: '4 horas' }, '12h': { ms: 12 * 3600e3, iv: '1h', label: '12 horas' },
+  '24h': { ms: 24 * 3600e3, iv: '1h', label: '24 horas' },
+};
+const HIST_BARS = 40000; // velas de historial donde buscar parecidos
+const BACKTEST = 60; // periodos pasados que se evalúan
+const SHOW_PERIODS = 16; // periodos pasados que se dibujan
+const historyCache = new Map();
+const pause = () => new Promise((r) => setTimeout(r, 0));
+
+async function loadHistory(sym, iv, onProgress) {
+  const key = sym + '|' + iv;
+  const step = INTERVAL_MS[iv];
+  let data = historyCache.get(key);
+  if (!data) {
+    const now = Date.now();
+    const start = Math.floor((now - HIST_BARS * step) / step) * step;
+    const chunks = [];
+    for (let t = start; t < now; t += 1000 * step) chunks.push(t);
+    const parts = [];
+    for (let i = 0; i < chunks.length; i += 8) {
+      const got = await Promise.all(chunks.slice(i, i + 8).map((t) => fetchKlines(sym, iv, { start: t, end: t + 1000 * step - 1, max: 1000 })));
+      parts.push(...got);
+      onProgress?.(Math.min(1, (i + 8) / chunks.length));
+    }
+    data = parts.flat();
+  } else {
+    // completar desde la última vela guardada
+    const more = await fetchKlines(sym, iv, { start: data.at(-1).t, max: 3000 });
+    data = data.filter((c) => c.t < (more[0]?.t ?? Infinity)).concat(more);
+  }
+  const seen = new Set();
+  data = data.filter((c) => !seen.has(c.t) && seen.add(c.t)).sort((a, b) => a.t - b.t);
+  historyCache.set(key, data);
+  return data;
+}
+
+class PredPanel {
+  constructor(id, defaults) {
+    this.id = id;
+    this.kind = 'pred';
+    this.cfg = { ...defaults, ...store.get('panel-' + id, {}) };
+    this.reqId = 0;
+    this.buildDom();
+    this.buildChart();
+  }
+
+  save() { store.set('panel-' + this.id, this.cfg); }
+  get H() { return HORIZONS[this.cfg.horizon]; }
+  get logKey() { return `pred-log-${this.cfg.coin}-${this.cfg.horizon}`; }
+
+  buildDom() {
+    const c = this.cfg;
+    const grip = h('span', { class: 'grip', title: 'Arrastra para mover este panel a otro hueco' }, '⠿');
+    grip.addEventListener('pointerdown', (e) => startPanelDrag(e, this));
+    this.coinSel = h('select', { class: 'coin', title: 'Moneda', onchange: (e) => { c.coin = e.target.value; this.save(); this.reload(); } });
+    this.fillCoins();
+    const horSel = h('select', { title: 'Cuánto tiempo hacia delante se pronostica', onchange: (e) => { c.horizon = e.target.value; this.save(); this.reload(); } },
+      Object.entries(HORIZONS).map(([k, v]) => h('option', { value: k, selected: c.horizon === k }, `próx. ${v.label}`)));
+    const help = h('details', { class: 'menu' }, h('summary', { class: 'icon', title: '¿Cómo funciona?' }, '?'),
+      h('div', { class: 'menu-body help' },
+        h('b', {}, 'Cómo se pronostica'),
+        h('p', {}, 'Se toma la forma de las últimas velas y se buscan en el historial de la moneda (hasta 40.000 velas) las 25 situaciones más parecidas. Lo que pasó después en esos casos, ajustado a la volatilidad de hoy, da la línea naranja (mediana) y la zona probable (20–80 %).'),
+        h('p', {}, 'Cada periodo pasado se pronostica solo con datos anteriores a él, para medir el acierto sin trampa. Las predicciones hechas con la app abierta se guardan y cuentan como «en vivo».'),
+        h('p', {}, '● verde: acertó si sube o baja. ● rojo: falló. «Sin pronóstico» es el error de decir que el precio no cambia: si nuestro error no es menor, el pronóstico no aporta.'),
+        h('p', { class: 'muted' }, 'Experimental y educativo. No es asesoramiento financiero.')));
+    this.titleEl = h('div', { class: 'ptitle' });
+    this.statsEl = h('div', { class: 'pstats' });
+    this.chartEl = h('div', { class: 'chart' });
+    this.nowEl = h('div', { class: 'signal' });
+    this.root = h('section', { class: 'panel pred', id: this.id },
+      h('header', {}, h('div', { class: 'controls' }, grip, this.coinSel, horSel, h('span', { class: 'spacer' }), help,
+        h('button', { class: 'icon', title: 'Ampliar / reducir este panel', onclick: () => this.root.classList.toggle('maxed') }, '⤢')),
+      h('div', { class: 'phead' }, this.titleEl, this.statsEl)),
+      h('div', { class: 'chartwrap' }, this.chartEl), this.nowEl);
+  }
+
+  fillCoins() { Panel.prototype.fillCoins.call(this); }
+
+  buildChart() {
+    const t = THEMES[theme];
+    this.chart = createChart(this.chartEl, {
+      autoSize: true,
+      layout: { background: { color: t.bg }, textColor: t.text, fontSize: 11 },
+      grid: { vertLines: { color: t.grid }, horzLines: { color: t.grid } },
+      rightPriceScale: { borderVisible: false },
+      timeScale: { borderVisible: false, timeVisible: true, rightOffset: 2 },
+      localization: { locale: 'es-ES' },
+    });
+    const line = (o) => this.chart.addSeries(LineSeries, { priceFormat: PF, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false, ...o });
+    this.real = line({ color: t.line, lineWidth: 2, lastValueVisible: true, priceLineVisible: true, crosshairMarkerVisible: true, title: 'Real' });
+    this.pastA = line({ color: '#f5a623', lineWidth: 2, lineStyle: LineStyle.Dashed });
+    this.pastB = line({ color: '#f5a623', lineWidth: 2, lineStyle: LineStyle.Dashed });
+    this.bandHi = line({ color: '#f5a62399', lineWidth: 1, lineStyle: LineStyle.Dotted });
+    this.bandLo = line({ color: '#f5a62399', lineWidth: 1, lineStyle: LineStyle.Dotted });
+    this.next = line({ color: '#ff9800', lineWidth: 3, lastValueVisible: true, title: 'Pronóstico' });
+    this.markers = createSeriesMarkers(this.real, []);
+  }
+
+  applyTheme() {
+    const t = THEMES[theme];
+    this.chart.applyOptions({ layout: { background: { color: t.bg }, textColor: t.text }, grid: { vertLines: { color: t.grid }, horzLines: { color: t.grid } } });
+    this.real.applyOptions({ color: t.line });
+  }
+
+  destroy() { this.reqId++; this.unsub?.(); this.chart.remove(); this.root.remove(); }
+
+  async reload() {
+    const id = ++this.reqId;
+    this.unsub?.(); this.unsub = null;
+    const { iv } = this.H;
+    this.titleEl.innerHTML = `<b>${this.cfg.coin}/USDT</b> pronóstico · cargando historial…`;
+    this.statsEl.textContent = ''; this.nowEl.textContent = '';
+    try {
+      this.data = await loadHistory(this.cfg.coin, iv, (p) => { if (id === this.reqId) this.titleEl.innerHTML = `<b>${this.cfg.coin}/USDT</b> pronóstico · cargando historial ${Math.round(p * 100)} %…`; });
+      if (id !== this.reqId) return;
+      await this.compute(id, true);
+      this.unsub = subscribeLive(this.cfg.coin, iv, {
+        onKline: (k, closed) => this.onLive(k, closed, id),
+        onStatus: (s) => this.root.classList.toggle('stale', s !== 'live'),
+      });
+    } catch (e) {
+      if (id !== this.reqId) return;
+      this.titleEl.textContent = `${this.cfg.coin}/USDT · error al cargar datos (${e.message}). Reintentando…`;
+      setTimeout(() => id === this.reqId && this.reload(), 8000);
+    }
+  }
+
+  onLive(k, closed, id) {
+    if (id !== this.reqId) return;
+    const d = this.data, last = d.at(-1);
+    if (last.t === k.t) d[d.length - 1] = k; else if (k.t > last.t) d.push(k); else return;
+    this.real.update({ time: toChartTime(k.t), value: k.close });
+    if (closed && !this.busy) this.compute(id, false);
+  }
+
+  // Calcula el pronóstico actual y evalúa los periodos pasados.
+  async compute(id, fit) {
+    this.busy = true;
+    try {
+      const { ms, iv } = this.H;
+      const step = INTERVAL_MS[iv], steps = Math.round(ms / step);
+      const W = Math.max(24, Math.min(60, steps * 2));
+      // solo velas cerradas
+      const d = this.data.filter((c) => c.closeT < Date.now());
+      const P = prepare(d.map((c) => c.close));
+      const idx = new Map(d.map((c, i) => [c.t, i]));
+      const log = store.get(this.logKey, []);
+      const logBy = new Map(log.map((e) => [e.t0, e]));
+
+      // periodos pasados alineados a la rejilla del horizonte: pronóstico hecho al empezar cada uno
+      const curStart = Math.floor(Date.now() / ms) * ms;
+      const results = [];
+      for (let k = BACKTEST; k >= 1; k--) {
+        const t0 = curStart - k * ms;
+        const i0 = idx.get(t0 - step); // última vela cerrada antes del inicio
+        const iEnd = idx.get(t0 + ms - step);
+        if (i0 == null || iEnd == null) continue;
+        let e = logBy.get(t0);
+        if (!e) {
+          const f = analogForecast(P, i0, steps, { W });
+          if (!f) continue;
+          e = { t0, p0: d[i0].close, med: f.med, lo: f.lo, hi: f.hi, probUp: f.probUp, live: false };
+        }
+        results.push({ ...e, end: d[iEnd].close, s: score(e, e.p0, d[iEnd].close) });
+        if (k % 10 === 0) { await pause(); if (id !== this.reqId) return; }
+      }
+
+      // pronóstico del periodo en curso (se guarda una vez: es el registro "en vivo")
+      const iCur = idx.get(curStart - step);
+      if (iCur != null && !logBy.has(curStart)) {
+        const f = analogForecast(P, iCur, steps, { W });
+        if (f) {
+          log.push({ t0: curStart, p0: d[iCur].close, med: f.med.map((v) => +v.toFixed(6)), lo: f.lo.map((v) => +v.toFixed(6)), hi: f.hi.map((v) => +v.toFixed(6)), probUp: f.probUp, live: true });
+          store.set(this.logKey, log.slice(-300));
+        }
+      }
+      // pronóstico desde ahora (última vela cerrada) hacia delante
+      const iNow = d.length - 1;
+      const fNow = analogForecast(P, iNow, steps, { W });
+      if (id !== this.reqId) return;
+      this.draw(d, results, fNow, steps, step, fit);
+      this.describe(d, results, fNow, steps, step);
+    } finally { this.busy = false; }
+  }
+
+  draw(d, results, fNow, steps, step, fit) {
+    const shown = results.slice(-SHOW_PERIODS);
+    const from = shown.length ? shown[0].t0 - steps * step : d.at(-1).t - SHOW_PERIODS * steps * step;
+    const real = d.filter((c) => c.t >= from);
+    this.real.setData(real.map((c) => ({ time: toChartTime(c.t), value: c.close })));
+    // las predicciones pasadas alternan en dos series para que no se unan entre sí
+    const segA = [], segB = [];
+    shown.forEach((r, n) => {
+      const seg = n % 2 ? segB : segA;
+      // cada pronóstico empieza al inicio del periodo con el precio de la última vela cerrada
+      r.med.forEach((m, s) => seg.push({ time: toChartTime(r.t0 + (s - 1) * step), value: r.p0 * (1 + m) }));
+      seg.push({ time: toChartTime(r.t0 + steps * step) });
+    });
+    const clean = (a) => a.filter((p, i) => i === a.length - 1 || p.time < a[i + 1].time);
+    this.pastA.setData(clean(segA).filter((p, i, a) => !(i === a.length - 1 && p.value == null)));
+    this.pastB.setData(clean(segB).filter((p, i, a) => !(i === a.length - 1 && p.value == null)));
+    if (fNow) {
+      const last = d.at(-1);
+      const pt = (arr) => arr.map((m, s) => ({ time: toChartTime(last.t + s * step), value: last.close * (1 + m) }));
+      this.next.setData(pt(fNow.med)); this.bandHi.setData(pt(fNow.hi)); this.bandLo.setData(pt(fNow.lo));
+    } else { this.next.setData([]); this.bandHi.setData([]); this.bandLo.setData([]); }
+    const times = new Set(real.map((c) => toChartTime(c.t)));
+    this.markers.setMarkers(shown.map((r) => ({ time: toChartTime(r.t0 + (steps - 1) * step), position: 'inBar', shape: 'circle', size: 0.6, color: r.s.hit ? '#26a69a' : '#ef5350' }))
+      .filter((m) => times.has(m.time)));
+    if (fit) requestAnimationFrame(() => requestAnimationFrame(() => this.chart.timeScale().fitContent()));
+  }
+
+  describe(d, results, fNow, steps, step) {
+    const H = this.H;
+    const n = results.length;
+    const hits = results.filter((r) => r.s.hit).length;
+    const live = results.filter((r) => r.live);
+    const avg = (arr, f) => arr.reduce((a, r) => a + f(r), 0) / (arr.length || 1);
+    const err = avg(results, (r) => r.s.err) * 100, naive = avg(results, (r) => r.s.naiveErr) * 100;
+    const band = avg(results, (r) => (r.s.inBand ? 1 : 0)) * 100;
+    const hitPct = n ? (hits / n) * 100 : 0;
+    this.titleEl.innerHTML = `<b>${this.cfg.coin}/USDT</b> pronóstico próx. ${H.label} <span class="muted">(vela ${H.iv}, ${fmtVol(d.length)} velas de historial)</span>`;
+    this.statsEl.innerHTML = n
+      ? `Acierto subida/bajada <b class="${hitPct > 52 ? 'up' : hitPct < 48 ? 'down' : ''}">${hitPct.toFixed(0)} %</b> (${hits}/${n})`
+        + ` · Error medio <b class="${err < naive ? 'up' : 'down'}">${err.toFixed(2).replace('.', ',')} %</b> <span class="muted" title="Error si se dijera que el precio no cambia">(sin pronóstico ${naive.toFixed(2).replace('.', ',')} %)</span>`
+        + ` · En zona ${band.toFixed(0)} %`
+        + (live.length ? ` · <span title="Predicciones guardadas con la app abierta">en vivo ${live.filter((r) => r.s.hit).length}/${live.length}</span>` : '')
+      : 'Aún no hay periodos para evaluar.';
+    if (!fNow) { this.nowEl.textContent = 'No hay suficiente historial para pronosticar.'; return; }
+    const last = d.at(-1);
+    const m = fNow.med.at(-1), lo = fNow.lo.at(-1), hi = fNow.hi.at(-1);
+    const up = Math.round(fNow.probUp * fNow.n);
+    const until = fmtHour(last.t + (steps + 1) * step);
+    this.nowEl.innerHTML = `<div><b>Hasta las ${until}:</b> <b class="${m >= 0 ? 'up' : 'down'}">${m >= 0 ? '▲' : '▼'} ${fmtPct(m * 100)}</b> → ${fmtPrice(last.close * (1 + m))}`
+      + ` <span class="muted">· subió en ${up} de ${fNow.n} casos parecidos · zona probable ${fmtPrice(last.close * (1 + lo))} – ${fmtPrice(last.close * (1 + hi))}</span></div>`
+      + `<div class="disc">Experimental y educativo: busca situaciones parecidas en el pasado; no es asesoramiento financiero.</div>`;
+  }
+}
+
 // ---------- paneles: valores por defecto, cambio de tipo y vínculo ----------
 const BASE = { type: 'candles', ema: false, rsi: false, orb: false, levels: true };
 const KIND_DEFAULTS = {
@@ -508,13 +752,14 @@ const KIND_DEFAULTS = {
 const PANEL_DEFAULTS = {
   'hist-A': { ...BASE, ...KIND_DEFAULTS.history, coin: 'BTC', ema: true },
   'live-A': { ...BASE, ...KIND_DEFAULTS.live, coin: 'BTC', orb: true },
+  pred: { kind: 'pred', coin: 'BTC', horizon: '1h' },
   c1: { ...BASE, ...KIND_DEFAULTS.live, coin: 'ETH' },
   c2: { ...BASE, ...KIND_DEFAULTS.live, coin: 'SOL' },
   c3: { ...BASE, ...KIND_DEFAULTS.live, coin: 'XRP' },
 };
 
 function makePanel(id) {
-  const p = new Panel(id, PANEL_DEFAULTS[id]);
+  const p = id === 'pred' ? new PredPanel(id, PANEL_DEFAULTS[id]) : new Panel(id, PANEL_DEFAULTS[id]);
   panels.set(id, p);
   return p;
 }
@@ -540,9 +785,9 @@ function setLink(on) {
 }
 
 // ---------- disposición: arrastrar paneles y cambiar tamaños ----------
-const DEFAULT_LAYOUT = { order: ['hist-A', 'live-A', 'c1', 'c2', 'c3'], rows: [3, 2], top: [1, 1], bottom: [1, 1, 1] };
-let layout = { ...DEFAULT_LAYOUT, ...store.get('layout', {}) };
-if (!Array.isArray(layout.order) || [...layout.order].sort().join() !== [...DEFAULT_LAYOUT.order].sort().join()) layout = { ...DEFAULT_LAYOUT };
+const DEFAULT_LAYOUT = { order: ['hist-A', 'live-A', 'pred', 'c1', 'c2', 'c3'], rows: [3, 2], top: [1, 1, 1], bottom: [1, 1, 1] };
+let layout = { ...structuredClone(DEFAULT_LAYOUT), ...store.get('layout', {}) };
+if (!Array.isArray(layout.order) || [...layout.order].sort().join() !== [...DEFAULT_LAYOUT.order].sort().join()) layout = structuredClone(DEFAULT_LAYOUT);
 const saveLayout = () => store.set('layout', layout);
 
 let slots = [];
@@ -559,8 +804,8 @@ function buildGrid() {
     slots[s].style.flexGrow = layout[key][j];
     row.append(slots[s]);
   });
-  fill(top, [0, 1], 'top');
-  fill(bottom, [2, 3, 4], 'bottom');
+  fill(top, [0, 1, 2], 'top');
+  fill(bottom, [3, 4, 5], 'bottom');
   top.style.flexGrow = layout.rows[0]; bottom.style.flexGrow = layout.rows[1];
   grid.append(top, gutter('h', grid, 0, 'rows'), bottom);
   return grid;
@@ -603,7 +848,7 @@ function startPanelDrag(e, panel) {
   const grip = e.currentTarget;
   grip.setPointerCapture(e.pointerId);
   const from = panel.root.parentElement;
-  const ghost = h('div', { class: 'drag-ghost' }, `${panel.cfg.coin} · ${panel.kind === 'live' ? 'en vivo' : 'histórico'}`);
+  const ghost = h('div', { class: 'drag-ghost' }, `${panel.cfg.coin} · ${{ live: 'en vivo', history: 'histórico', pred: 'pronóstico' }[panel.kind]}`);
   document.body.append(ghost);
   document.body.classList.add('dragging');
   from.classList.add('drag-from');
