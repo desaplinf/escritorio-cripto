@@ -34,15 +34,20 @@ máximo y mínimo del periodo de estudio.
 
 ## Pronóstico por situaciones parecidas (experimental)
 
-1. Se carga el historial de la moneda (hasta 40.000 velas: vela de 1m, 5m, 15m o 1h según el horizonte).
+1. Se carga el historial de la moneda (hasta 40.000 velas; vela de 1m a 1d según el periodo).
 2. Se toma la forma de las últimas velas (24–60) y se buscan las **25 situaciones más parecidas**
    del historial (forma normalizada por volatilidad, sin solaparse).
-3. Lo que pasó después en esos casos, ajustado a la volatilidad actual, da la **mediana**
-   (línea naranja gruesa) y la **zona probable** (percentiles 20–80, punteada).
-4. Para medir el acierto, cada uno de los últimos 60 periodos se pronostica **solo con datos
-   anteriores** a él (líneas naranjas discontinuas; ● verde si acertó subida/bajada, ● rojo si no).
-   El error medio se compara con el de decir «no cambia»: si no es menor, el pronóstico no aporta.
-5. Las predicciones hechas con la app abierta se guardan en el dispositivo y cuentan como «en vivo».
+3. Lo que pasó después, ajustado a la volatilidad actual, da la **mediana** (violeta) y la
+   **zona probable** (percentiles 20–80: rosa arriba, verde agua abajo). Cada línea tiene su color (ver «i»).
+4. **Varios periodos a la vez**: el periodo principal (15 min … 1 mes) y los que se marquen en
+   ⚙ → «Predecir también», cada uno con su color y una tabla resumen.
+5. **Consejos** (educativos): COMPRAR si ≥ 60 % de los casos subieron y la mediana sube > 0,15 %
+   (entrada, objetivo, objetivo 2 y stop en el gráfico); VENDER / NO COMPRAR si ≥ 60 % bajaron
+   (salida, recompra y límite); si no, ESPERAR con «entrar si baja a» y «salir si sube a».
+6. Para medir el acierto, los últimos 60 periodos se pronostican **solo con datos anteriores**;
+   también se simula cómo habrían salido las compras aconsejadas (objetivo, stop o final).
+   ⚠ avisa cuando el modelo no ha demostrado ventaja para esa moneda y periodo.
+7. Las predicciones hechas con la app abierta se guardan en el dispositivo y cuentan como «en vivo».
 
 ## Pila tecnológica (todo gratis, sin claves)
 

@@ -96,3 +96,14 @@ footer { color:var(--muted); font-size:11px; padding:4px 10px 8px; text-align:ce
 .sw.candle { display:inline-flex; gap:4px; margin-top:-6px; } .sw.candle i { display:inline-block; width:6px; height:12px; border-radius:1px; }
 .pred-tag { color:#d16bff; font-weight:700; }
 .panel.pred .chartwrap { border-top:2px solid #d16bff33; }
+
+.advice { line-height:1.6; }
+.badge { display:inline-block; padding:0 7px; border-radius:4px; font-weight:800; font-size:11px; letter-spacing:.3px; color:#fff; margin-right:4px; }
+.badge.buy { background:#2979ff; } .badge.sell { background:#ff6d00; } .badge.wait { background:#607d8b; }
+.warn { color:#ffb300; font-size:11px; }
+.htab { border-collapse:collapse; margin-top:4px; font-size:11.5px; }
+.htab td { padding:1px 6px 1px 0; white-space:nowrap; }
+.htab .sw { width:16px; }
+.mhead { padding:6px 6px 2px; color:var(--muted); font-size:11px; border-top:1px solid var(--border); margin-top:4px; }
+.extra-box { display:grid; grid-template-columns:1fr 1fr; }
+.panel.pred .signal { max-height:40%; overflow:auto; }

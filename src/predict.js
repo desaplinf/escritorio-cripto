@@ -92,3 +92,43 @@ export function score(pred, p0, actualEnd) {
     inBand: real >= pred.lo.at(-1) && real <= pred.hi.at(-1),
   };
 }
+
+/**
+ * Consejo a partir de un pronóstico (EDUCATIVO, no es asesoramiento financiero).
+ *  - buy: probabilidad de subida >= 60 % y mediana >= +0,15 % (para cubrir comisiones).
+ *  - sell: probabilidad de subida <= 40 % y mediana <= -0,15 %.
+ *  - wait: en otro caso; se dan los límites de la zona probable para entrar o salir.
+ * Precios: entry/exit (ahora), tp (objetivo = mediana), tp2 (zona alta), stop (por debajo de la zona baja).
+ */
+export function advise(f, p0) {
+  const m = f.med.at(-1), lo = f.lo.at(-1), hi = f.hi.at(-1);
+  const buf = Math.max((hi - lo) * 0.25, 0.001);
+  if (f.probUp >= 0.6 && m >= 0.0015) {
+    const a = { action: 'buy', entry: p0, tp: p0 * (1 + m), tp2: p0 * (1 + Math.max(hi, m)), stop: p0 * (1 + Math.min(lo, -buf) - buf) };
+    a.rr = (a.tp - a.entry) / (a.entry - a.stop);
+    if (a.rr >= 0.5) return a;
+  }
+  if (f.probUp <= 0.4 && m <= -0.0015) {
+    const a = { action: 'sell', exit: p0, rebuy: p0 * (1 + m), stop: p0 * (1 + Math.max(hi, buf) + buf) };
+    a.rr = (a.exit - a.rebuy) / (a.stop - a.exit);
+    if (a.rr >= 0.5) return a;
+  }
+  return { action: 'wait', buyBelow: p0 * (1 + Math.min(lo, -buf)), sellAbove: p0 * (1 + Math.max(hi, buf)) };
+}
+
+/**
+ * Simula un consejo pasado con las velas del periodo (de la primera a la última).
+ * Compra: sale en el stop o en el objetivo si se tocan (lo que ocurra antes); si no, al final.
+ * Venta: acierta si el precio acabó más bajo (se evitó esa bajada).
+ */
+export function simulateAdvice(a, p0, bars) {
+  if (a.action === 'buy') {
+    for (const c of bars) {
+      if (c.low <= a.stop) return { ret: a.stop / p0 - 1, how: 'stop' };
+      if (c.high >= a.tp) return { ret: a.tp / p0 - 1, how: 'objetivo' };
+    }
+    return { ret: bars.at(-1).close / p0 - 1, how: 'final' };
+  }
+  if (a.action === 'sell') return { ret: p0 / bars.at(-1).close - 1, how: 'final' };
+  return null;
+}
