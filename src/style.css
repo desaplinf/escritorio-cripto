@@ -86,3 +86,13 @@ footer { color:var(--muted); font-size:11px; padding:4px 10px 8px; text-align:ce
   select.coin { max-width:140px; }
   .panel.maxed { inset:0; border-radius:0; }
 }
+
+.info-btn { font-family:Georgia, serif; font-style:italic; font-weight:700; border:1px solid var(--border) !important; border-radius:50% !important; width:20px; height:20px; padding:0 !important; display:inline-flex; align-items:center; justify-content:center; font-size:12px !important; }
+.legend { border-collapse:collapse; margin-top:6px; }
+.legend td { padding:3px 4px; vertical-align:top; }
+.legend td:first-child { width:30px; padding-top:9px; }
+.sw { display:inline-block; width:26px; }
+.sw.bar, .sw.area { height:10px; border-radius:2px; margin-top:-4px; }
+.sw.candle { display:inline-flex; gap:4px; margin-top:-6px; } .sw.candle i { display:inline-block; width:6px; height:12px; border-radius:1px; }
+.pred-tag { color:#d16bff; font-weight:700; }
+.panel.pred .chartwrap { border-top:2px solid #d16bff33; }

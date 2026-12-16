@@ -65,6 +65,21 @@ const panels = new Map(); // id -> Panel
 const LINKED = ['hist-A', 'live-A'];
 let linkOn = store.get('link', true);
 
+// ---------- leyenda «i» ----------
+function swatch(kind, color) {
+  if (kind === 'candle') return '<span class="sw candle"><i style="background:#26a69a"></i><i style="background:#ef5350"></i></span>';
+  if (kind === 'bar') return `<span class="sw bar" style="background:${color}"></span>`;
+  if (kind === 'area') return `<span class="sw area" style="background:${color}"></span>`;
+  const style = { dash: 'dashed', dot: 'dotted', solid: 'solid', line: 'solid', thick: 'solid' }[kind];
+  return `<span class="sw" style="border-top:${kind === 'thick' ? 4 : 2}px ${style} ${color}"></span>`;
+}
+const legendRows = (rows) => `<table class="legend">${rows.map(([k, c, t]) => `<tr><td>${swatch(k, c)}</td><td>${t}</td></tr>`).join('')}</table>`;
+function legendButton(getHtml) {
+  const body = h('div', { class: 'menu-body help' });
+  return h('details', { class: 'menu', ontoggle: (e) => { if (e.target.open) body.innerHTML = getHtml(); } },
+    h('summary', { class: 'icon info-btn', title: 'Qué significa cada color y línea' }, 'i'), body);
+}
+
 // ---------- Panel ----------
 class Panel {
   constructor(id, defaults) {
@@ -100,8 +115,9 @@ class Panel {
       this.winSel = h('select', { title: 'Periodo de estudio: cuánto tiempo hacia atrás se muestra', onchange: (e) => { c.window = e.target.value; this.save(); this.reload(); } },
         Object.entries(WINDOW_LABEL).map(([k, l]) => h('option', { value: k, selected: c.window === k }, `últ. ${l}`)));
       kids.push(this.winSel, this.intSel);
-      const chk = h('input', { type: 'checkbox', checked: c.levels, onchange: (e) => { c.levels = e.target.checked; this.save(); this.applyLevels(); } });
-      kids.push(h('label', { class: 'chk', title: 'Si está marcado, las líneas de máximo/mínimo y de la estrategia ORB aparecen al pasar el puntero por el gráfico' }, chk, 'Niveles'));
+      if (!c.lines) c.lines = c.levels === false ? 'off' : 'hover';
+      kids.push(h('select', { title: 'Cuándo se ven las líneas de máximo/mínimo y de la estrategia ORB', onchange: (e) => { c.lines = e.target.value; this.save(); this.applyLevels(); } },
+        [['hover', '📏 al pasar'], ['always', '📏 fijas'], ['off', '📏 ocultas']].map(([v, l]) => h('option', { value: v, selected: c.lines === v }, l))));
     } else {
       this.rangeSel = h('select', { title: 'Periodo', onchange: (e) => { c.range = e.target.value; this.save(); this.toggleCustom(); this.reload(); } },
         Object.entries(RANGE_LABEL).map(([k, l]) => h('option', { value: k, selected: c.range === k }, l)));
@@ -115,14 +131,14 @@ class Panel {
       kids.push(h('label', { class: 'chk link', title: 'Misma moneda en los dos paneles grandes' },
         h('input', { type: 'checkbox', checked: linkOn, onchange: (e) => setLink(e.target.checked) }), '🔗'));
     }
-    kids.push(h('span', { class: 'spacer' }), this.buildMenu(),
+    kids.push(h('span', { class: 'spacer' }), legendButton(() => this.legend()), this.buildMenu(),
       h('button', { class: 'icon', title: 'Ampliar / reducir este panel', onclick: () => this.root.classList.toggle('maxed') }, '⤢'));
 
     this.titleEl = h('div', { class: 'ptitle' });
     this.statsEl = h('div', { class: 'pstats' });
     this.chartEl = h('div', { class: 'chart' });
     this.infoEl = h('div', { class: 'info hidden' });
-    this.chartWrap = h('div', { class: 'chartwrap', onpointerleave: () => this.setHover(false) }, this.chartEl, this.infoEl);
+    this.chartWrap = h('div', { class: 'chartwrap', onpointerenter: () => this.setHover(true), onpointerleave: () => this.setHover(false) }, this.chartEl, this.infoEl);
     this.signalEl = live ? h('div', { class: 'signal hidden' }) : null;
     this.root = h('section', { class: `panel ${this.kind}`, id: this.id },
       h('header', {}, h('div', { class: 'controls' }, kids), h('div', { class: 'phead' }, this.titleEl, this.statsEl)),
@@ -170,7 +186,6 @@ class Panel {
     this.chart.priceScale('vol').applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
     this.rebuildSeries(false);
     this.chart.subscribeClick((p) => this.onClick(p));
-    this.chart.subscribeCrosshairMove((p) => this.setHover(!!p.point));
   }
 
   destroy() {
@@ -214,7 +229,7 @@ class Panel {
   }
 
   // ----- niveles (máx/mín, ORB): en vivo solo se ven al pasar el puntero si «Niveles» está marcado -----
-  levelsVisible() { return this.kind === 'history' || (this.cfg.levels && this.hover); }
+  levelsVisible() { return this.kind === 'history' || this.cfg.lines === 'always' || (this.cfg.lines === 'hover' && this.hover); }
 
   addLine(opts) {
     const on = this.levelsVisible();
@@ -224,10 +239,11 @@ class Panel {
   }
   removeLine(line) { if (!line) return; this.series.removePriceLine(line); this.lines.delete(line); }
 
+  // Al salir se espera un poco: así no parpadea al rozar el borde o las escalas.
   setHover(v) {
-    if (v === this.hover) return;
-    this.hover = v;
-    if (this.kind === 'live') this.applyLevels();
+    clearTimeout(this.hoverTimer);
+    if (v) { this.hover = true; if (this.kind === 'live') this.applyLevels(); return; }
+    this.hoverTimer = setTimeout(() => { this.hover = false; if (this.kind === 'live') this.applyLevels(); }, 400);
   }
 
   applyLevels() {
@@ -236,7 +252,6 @@ class Panel {
     this.levelsShown = on;
     for (const [line, title] of this.lines) line.applyOptions({ lineVisible: on, axisLabelVisible: on, title: on ? title : '' });
     this.updateMarkers();
-    this.signalEl?.classList.toggle('expanded', on);
   }
 
   // ----- datos -----
@@ -344,8 +359,9 @@ class Panel {
 
   updateMarkers() {
     const ms = [];
-    if (this.levelsVisible()) {
-      if (this.extremes) {
+    const showMarks = this.kind === 'history' || this.cfg.lines === 'always';
+    if (showMarks) {
+      if (this.extremes && this.kind === 'history') {
         ms.push({ time: toChartTime(this.extremes.hi.t), position: 'aboveBar', color: '#26a69a', shape: 'arrowDown', text: 'Máx' });
         ms.push({ time: toChartTime(this.extremes.lo.t), position: 'belowBar', color: '#ef5350', shape: 'arrowUp', text: 'Mín' });
       }
@@ -458,9 +474,8 @@ class Panel {
       if (orb?.status.code === 'waiting' && trendUp) note = '<br>✔️ Tendencia de 1h a favor de una ruptura alcista.';
       const nyOpen = orb ? fmtHour(orb.session.open) : '';
       // Siempre se ve una línea corta; el detalle solo con «Niveles» y el puntero encima.
-      this.signalEl.innerHTML = `<div class="sig-${orb?.status.code}"><span class="muted">ORB:</span> ${orb?.status.text || 'Sin datos'}</div>
-        <div class="more"><div class="muted">Apertura EEUU ${nyOpen} hora local · ${ctx}${note}</div>
-        <div class="disc">Educativo. No es asesoramiento financiero; ninguna estrategia garantiza beneficios.</div></div>`;
+      this.signalEl.innerHTML = `<div class="sig-${orb?.status.code}"><span class="muted">ORB:</span> ${orb?.status.text || 'Sin datos'} <span class="muted">· más en ⓘ</span></div>`;
+      this.orbDetail = `Apertura EEUU ${nyOpen} hora local · ${ctx}${note}`;
       this.signalEl.classList.remove('hidden');
       const code = orb?.status.code;
       if (this.prevOrbCode && code !== this.prevOrbCode && ['long', 't1', 'done_t2', 'stopped', 'bearish'].includes(code)) notify(`${sym}: ${orb.status.text}`);
@@ -470,6 +485,29 @@ class Panel {
       this.signalEl.classList.remove('hidden');
     }
     this.orbTimer = setTimeout(() => this.refreshORB(), 60e3);
+  }
+
+  legend() {
+    const live = this.kind === 'live';
+    const rows = [
+      ['candle', '', 'Vela verde: cerró más alto de lo que abrió (subió). Vela roja: cerró más bajo (bajó). La mecha marca el máximo y mínimo de ese tramo.'],
+      ['bar', '#26a69a88', 'Barras de abajo: volumen (cuánto se negoció). Verde si la vela subió, roja si bajó.'],
+      ['dash', '#26a69a', `<b>Máx</b>: precio más alto del ${live ? 'periodo de estudio' : 'periodo'}.`],
+      ['dash', '#ef5350', `<b>Mín</b>: precio más bajo del ${live ? 'periodo de estudio' : 'periodo'}.`],
+      ['dot', '#4f8cff', 'Línea fina punteada con etiqueta de color: precio actual.'],
+    ];
+    if (this.cfg.ema) rows.push(['line', '#f5a623', '<b>EMA 20</b>: media de las últimas 20 velas (tendencia corta).'], ['line', '#b36bff', '<b>EMA 50</b>: media de 50 velas (tendencia media). Si la naranja está encima de la morada, la tendencia corta es alcista.']);
+    if (this.cfg.rsi) rows.push(['line', '#4fc3f7', '<b>RSI 14</b> (abajo): fuerza del movimiento. Más de 70 = sobrecompra (posible freno), menos de 30 = sobreventa.']);
+    if (live && this.cfg.orb) rows.push(
+      ['solid', '#2ecc71', '<b>ORB máx</b>: máximo de la primera hora de Wall Street. Si una vela de 5 min cierra encima, la estrategia marca COMPRA.'],
+      ['solid', '#e74c3c', '<b>ORB mín</b>: mínimo de esa primera hora. Si cierra debajo, la estrategia dice no comprar.'],
+      ['dot', '#999', '<b>ORB medio</b>: mitad del rango; se usa como stop tras comprar.'],
+      ['dot', '#e74c3c', '<b>STOP</b>: precio de salida para limitar la pérdida.'],
+      ['dot', '#f1c40f', '<b>Objetivo 1 y 2</b>: precios para vender con ganancia (1 y 2 veces el riesgo).']);
+    let html = legendRows(rows);
+    if (live) html += `<p class="muted">Con el selector 📏 eliges si las líneas salen al pasar el puntero, fijas u ocultas.</p>`;
+    if (live && this.cfg.orb && this.orbDetail) html += `<p>${this.orbDetail}</p>`;
+    return `<b>Cómo leer este gráfico</b>${html}<p class="muted">Pincha una vela para ver su ficha. Educativo; no es asesoramiento financiero.</p>`;
   }
 
   // ----- clic en vela -----
@@ -504,12 +542,15 @@ class Panel {
 const HORIZONS = {
   '15m': { ms: 15 * 60e3, iv: '1m', label: '15 min' }, '30m': { ms: 30 * 60e3, iv: '1m', label: '30 min' },
   '1h': { ms: 3600e3, iv: '5m', label: '1 hora' }, '2h': { ms: 2 * 3600e3, iv: '5m', label: '2 horas' },
-  '4h': { ms: 4 * 3600e3, iv: '15m', label: '4 horas' }, '12h': { ms: 12 * 3600e3, iv: '1h', label: '12 horas' },
-  '24h': { ms: 24 * 3600e3, iv: '1h', label: '24 horas' },
+  '4h': { ms: 4 * 3600e3, iv: '15m', label: '4 horas' }, '8h': { ms: 8 * 3600e3, iv: '30m', label: '8 horas' },
+  '12h': { ms: 12 * 3600e3, iv: '1h', label: '12 horas' }, '24h': { ms: 24 * 3600e3, iv: '1h', label: '1 día' },
+  '3d': { ms: 3 * 86400e3, iv: '2h', label: '3 días' }, '1w': { ms: 7 * 86400e3, iv: '4h', label: '1 semana' },
+  '2w': { ms: 14 * 86400e3, iv: '12h', label: '2 semanas' }, '1M': { ms: 30 * 86400e3, iv: '1d', label: '1 mes' },
 };
 const HIST_BARS = 40000; // velas de historial donde buscar parecidos
+const HIST_FROM = Date.UTC(2017, 0, 1);
 const BACKTEST = 60; // periodos pasados que se evalúan
-const SHOW_PERIODS = 16; // periodos pasados que se dibujan
+const PRED_COLOR = '#d16bff'; // violeta: todo lo que es pronóstico
 const historyCache = new Map();
 const pause = () => new Promise((r) => setTimeout(r, 0));
 
@@ -519,7 +560,7 @@ async function loadHistory(sym, iv, onProgress) {
   let data = historyCache.get(key);
   if (!data) {
     const now = Date.now();
-    const start = Math.floor((now - HIST_BARS * step) / step) * step;
+    const start = Math.floor(Math.max(now - HIST_BARS * step, HIST_FROM) / step) * step;
     const chunks = [];
     for (let t = start; t < now; t += 1000 * step) chunks.push(t);
     const parts = [];
@@ -535,17 +576,24 @@ async function loadHistory(sym, iv, onProgress) {
     data = data.filter((c) => c.t < (more[0]?.t ?? Infinity)).concat(more);
   }
   const seen = new Set();
-  data = data.filter((c) => !seen.has(c.t) && seen.add(c.t)).sort((a, b) => a.t - b.t);
+  const now = Date.now();
+  data = data.filter((c) => c.t <= now && !seen.has(c.t) && seen.add(c.t)).sort((a, b) => a.t - b.t);
   historyCache.set(key, data);
   return data;
 }
+
+const PRED_LINES = [
+  ['lHiLo', 'Máx / mín (mechas)'], ['lClose', 'Máx / mín de cierre'], ['lOpen', 'Máx / mín de apertura'], ['lTrend', 'Línea de tendencia'],
+];
 
 class PredPanel {
   constructor(id, defaults) {
     this.id = id;
     this.kind = 'pred';
     this.cfg = { ...defaults, ...store.get('panel-' + id, {}) };
+    if (!HORIZONS[this.cfg.horizon]) this.cfg.horizon = '1h';
     this.reqId = 0;
+    this.lines = [];
     this.buildDom();
     this.buildChart();
   }
@@ -560,21 +608,23 @@ class PredPanel {
     grip.addEventListener('pointerdown', (e) => startPanelDrag(e, this));
     this.coinSel = h('select', { class: 'coin', title: 'Moneda', onchange: (e) => { c.coin = e.target.value; this.save(); this.reload(); } });
     this.fillCoins();
-    const horSel = h('select', { title: 'Cuánto tiempo hacia delante se pronostica', onchange: (e) => { c.horizon = e.target.value; this.save(); this.reload(); } },
-      Object.entries(HORIZONS).map(([k, v]) => h('option', { value: k, selected: c.horizon === k }, `próx. ${v.label}`)));
-    const help = h('details', { class: 'menu' }, h('summary', { class: 'icon', title: '¿Cómo funciona?' }, '?'),
-      h('div', { class: 'menu-body help' },
-        h('b', {}, 'Cómo se pronostica'),
-        h('p', {}, 'Se toma la forma de las últimas velas y se buscan en el historial de la moneda (hasta 40.000 velas) las 25 situaciones más parecidas. Lo que pasó después en esos casos, ajustado a la volatilidad de hoy, da la línea naranja (mediana) y la zona probable (20–80 %).'),
-        h('p', {}, 'Cada periodo pasado se pronostica solo con datos anteriores a él, para medir el acierto sin trampa. Las predicciones hechas con la app abierta se guardan y cuentan como «en vivo».'),
-        h('p', {}, '● verde: acertó si sube o baja. ● rojo: falló. «Sin pronóstico» es el error de decir que el precio no cambia: si nuestro error no es menor, el pronóstico no aporta.'),
-        h('p', { class: 'muted' }, 'Experimental y educativo. No es asesoramiento financiero.')));
+    const horSel = h('select', { title: 'Cuánto tiempo hacia delante se intenta predecir', onchange: (e) => { c.horizon = e.target.value; this.save(); this.reload(); } },
+      Object.entries(HORIZONS).map(([k, v]) => h('option', { value: k, selected: c.horizon === k }, `predecir ${v.label}`)));
+    const showSel = h('select', { title: 'Cuántos pronósticos pasados se dibujan para comparar con la realidad', onchange: (e) => { c.show = +e.target.value; this.save(); this.redraw(true); } },
+      [4, 8, 16, 32].map((n) => h('option', { value: n, selected: c.show === n }, `ver ${n} anteriores`)));
+    const check = (key, label) => h('label', { class: 'mitem' },
+      h('input', { type: 'checkbox', checked: c[key], onchange: (e) => { c[key] = e.target.checked; this.save(); this.redraw(false); } }), label);
+    const menu = h('details', { class: 'menu' }, h('summary', { class: 'icon', title: 'Opciones del gráfico' }, '⚙'),
+      h('div', { class: 'menu-body' },
+        h('label', { class: 'mitem' }, 'Realidad en ', h('select', { onchange: (e) => { c.chart = e.target.value; this.save(); this.buildRealSeries(); this.redraw(false); } },
+          h('option', { value: 'candles', selected: c.chart === 'candles' }, 'Velas'), h('option', { value: 'line', selected: c.chart === 'line' }, 'Línea'))),
+        PRED_LINES.map(([k, l]) => check(k, l))));
     this.titleEl = h('div', { class: 'ptitle' });
     this.statsEl = h('div', { class: 'pstats' });
     this.chartEl = h('div', { class: 'chart' });
     this.nowEl = h('div', { class: 'signal' });
     this.root = h('section', { class: 'panel pred', id: this.id },
-      h('header', {}, h('div', { class: 'controls' }, grip, this.coinSel, horSel, h('span', { class: 'spacer' }), help,
+      h('header', {}, h('div', { class: 'controls' }, grip, this.coinSel, horSel, showSel, h('span', { class: 'spacer' }), legendButton(() => this.legend()), menu,
         h('button', { class: 'icon', title: 'Ampliar / reducir este panel', onclick: () => this.root.classList.toggle('maxed') }, '⤢')),
       h('div', { class: 'phead' }, this.titleEl, this.statsEl)),
       h('div', { class: 'chartwrap' }, this.chartEl), this.nowEl);
@@ -592,20 +642,34 @@ class PredPanel {
       timeScale: { borderVisible: false, timeVisible: true, rightOffset: 2 },
       localization: { locale: 'es-ES' },
     });
+    // fondo violeta suave en la zona futura (lo que aún no ha pasado)
+    this.zone = this.chart.addSeries(HistogramSeries, { priceScaleId: 'zone', color: PRED_COLOR + '22', priceLineVisible: false, lastValueVisible: false });
+    this.chart.priceScale('zone').applyOptions({ scaleMargins: { top: 0, bottom: 0 }, visible: false });
     const line = (o) => this.chart.addSeries(LineSeries, { priceFormat: PF, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false, ...o });
-    this.real = line({ color: t.line, lineWidth: 2, lastValueVisible: true, priceLineVisible: true, crosshairMarkerVisible: true, title: 'Real' });
-    this.pastA = line({ color: '#f5a623', lineWidth: 2, lineStyle: LineStyle.Dashed });
-    this.pastB = line({ color: '#f5a623', lineWidth: 2, lineStyle: LineStyle.Dashed });
-    this.bandHi = line({ color: '#f5a62399', lineWidth: 1, lineStyle: LineStyle.Dotted });
-    this.bandLo = line({ color: '#f5a62399', lineWidth: 1, lineStyle: LineStyle.Dotted });
-    this.next = line({ color: '#ff9800', lineWidth: 3, lastValueVisible: true, title: 'Pronóstico' });
+    this.trend = line({ color: '#9e9e9e', lineWidth: 1, lineStyle: LineStyle.Dashed });
+    this.pastA = line({ color: PRED_COLOR, lineWidth: 2, lineStyle: LineStyle.Dashed });
+    this.pastB = line({ color: PRED_COLOR, lineWidth: 2, lineStyle: LineStyle.Dashed });
+    this.bandHi = line({ color: PRED_COLOR + 'aa', lineWidth: 1, lineStyle: LineStyle.Dotted });
+    this.bandLo = line({ color: PRED_COLOR + 'aa', lineWidth: 1, lineStyle: LineStyle.Dotted });
+    this.next = line({ color: PRED_COLOR, lineWidth: 3, lastValueVisible: true, title: 'Pronóstico' });
+    this.buildRealSeries();
+  }
+
+  buildRealSeries() {
+    const t = THEMES[theme];
+    if (this.real) { this.markers?.detach?.(); this.chart.removeSeries(this.real); }
+    this.lines = [];
+    this.real = this.cfg.chart === 'candles'
+      ? this.chart.addSeries(CandlestickSeries, { priceFormat: PF, upColor: t.up, downColor: t.down, borderVisible: false, wickUpColor: t.up, wickDownColor: t.down, title: 'Real' })
+      : this.chart.addSeries(LineSeries, { priceFormat: PF, color: t.line, lineWidth: 2, title: 'Real' });
     this.markers = createSeriesMarkers(this.real, []);
+    this.real.setSeriesOrder(1); // la realidad debajo: el pronóstico se dibuja encima
   }
 
   applyTheme() {
     const t = THEMES[theme];
     this.chart.applyOptions({ layout: { background: { color: t.bg }, textColor: t.text }, grid: { vertLines: { color: t.grid }, horzLines: { color: t.grid } } });
-    this.real.applyOptions({ color: t.line });
+    this.buildRealSeries(); this.redraw(false);
   }
 
   destroy() { this.reqId++; this.unsub?.(); this.chart.remove(); this.root.remove(); }
@@ -613,6 +677,7 @@ class PredPanel {
   async reload() {
     const id = ++this.reqId;
     this.unsub?.(); this.unsub = null;
+    this.last = null;
     const { iv } = this.H;
     this.titleEl.innerHTML = `<b>${this.cfg.coin}/USDT</b> pronóstico · cargando historial…`;
     this.statsEl.textContent = ''; this.nowEl.textContent = '';
@@ -631,29 +696,29 @@ class PredPanel {
     }
   }
 
+  point(c) { return this.cfg.chart === 'candles' ? { time: toChartTime(c.t), open: c.open, high: c.high, low: c.low, close: c.close } : { time: toChartTime(c.t), value: c.close }; }
+
   onLive(k, closed, id) {
     if (id !== this.reqId) return;
     const d = this.data, last = d.at(-1);
     if (last.t === k.t) d[d.length - 1] = k; else if (k.t > last.t) d.push(k); else return;
-    this.real.update({ time: toChartTime(k.t), value: k.close });
+    this.real.update(this.point(k));
     if (closed && !this.busy) this.compute(id, false);
   }
 
-  // Calcula el pronóstico actual y evalúa los periodos pasados.
+  // Calcula el pronóstico actual y evalúa los periodos pasados (cada uno solo con datos anteriores).
   async compute(id, fit) {
     this.busy = true;
     try {
       const { ms, iv } = this.H;
       const step = INTERVAL_MS[iv], steps = Math.round(ms / step);
       const W = Math.max(24, Math.min(60, steps * 2));
-      // solo velas cerradas
-      const d = this.data.filter((c) => c.closeT < Date.now());
+      const d = this.data.filter((c) => c.closeT < Date.now()); // solo velas cerradas
       const P = prepare(d.map((c) => c.close));
       const idx = new Map(d.map((c, i) => [c.t, i]));
       const log = store.get(this.logKey, []);
       const logBy = new Map(log.map((e) => [e.t0, e]));
 
-      // periodos pasados alineados a la rejilla del horizonte: pronóstico hecho al empezar cada uno
       const curStart = Math.floor(Date.now() / ms) * ms;
       const results = [];
       for (let k = BACKTEST; k >= 1; k--) {
@@ -671,80 +736,131 @@ class PredPanel {
         if (k % 10 === 0) { await pause(); if (id !== this.reqId) return; }
       }
 
-      // pronóstico del periodo en curso (se guarda una vez: es el registro "en vivo")
+      // pronóstico del periodo en curso: se guarda una vez (registro "en vivo")
       const iCur = idx.get(curStart - step);
       if (iCur != null && !logBy.has(curStart)) {
         const f = analogForecast(P, iCur, steps, { W });
         if (f) {
-          log.push({ t0: curStart, p0: d[iCur].close, med: f.med.map((v) => +v.toFixed(6)), lo: f.lo.map((v) => +v.toFixed(6)), hi: f.hi.map((v) => +v.toFixed(6)), probUp: f.probUp, live: true });
+          const r6 = (a) => a.map((v) => +v.toFixed(6));
+          log.push({ t0: curStart, p0: d[iCur].close, med: r6(f.med), lo: r6(f.lo), hi: r6(f.hi), probUp: f.probUp, live: true });
           store.set(this.logKey, log.slice(-300));
         }
       }
-      // pronóstico desde ahora (última vela cerrada) hacia delante
-      const iNow = d.length - 1;
-      const fNow = analogForecast(P, iNow, steps, { W });
+      const fNow = analogForecast(P, d.length - 1, steps, { W }); // desde ahora hacia delante
       if (id !== this.reqId) return;
-      this.draw(d, results, fNow, steps, step, fit);
-      this.describe(d, results, fNow, steps, step);
+      this.last = { d, results, fNow, steps, step };
+      this.redraw(fit);
+      this.describe();
     } finally { this.busy = false; }
   }
 
-  draw(d, results, fNow, steps, step, fit) {
-    const shown = results.slice(-SHOW_PERIODS);
-    const from = shown.length ? shown[0].t0 - steps * step : d.at(-1).t - SHOW_PERIODS * steps * step;
-    const real = d.filter((c) => c.t >= from);
-    this.real.setData(real.map((c) => ({ time: toChartTime(c.t), value: c.close })));
-    // las predicciones pasadas alternan en dos series para que no se unan entre sí
+  redraw(fit) {
+    if (!this.last) return;
+    const { d, results, fNow, steps, step } = this.last;
+    const shown = results.slice(-(this.cfg.show || 8));
+    const from = shown.length ? shown[0].t0 - steps * step : d.at(-1).t - 8 * steps * step;
+    const real = this.data.filter((c) => c.t >= from);
+    this.real.setData(real.map((c) => this.point(c)));
+
+    // pronósticos pasados: dos series alternas para que no se unan entre sí
     const segA = [], segB = [];
     shown.forEach((r, n) => {
       const seg = n % 2 ? segB : segA;
-      // cada pronóstico empieza al inicio del periodo con el precio de la última vela cerrada
       r.med.forEach((m, s) => seg.push({ time: toChartTime(r.t0 + (s - 1) * step), value: r.p0 * (1 + m) }));
       seg.push({ time: toChartTime(r.t0 + steps * step) });
     });
-    const clean = (a) => a.filter((p, i) => i === a.length - 1 || p.time < a[i + 1].time);
-    this.pastA.setData(clean(segA).filter((p, i, a) => !(i === a.length - 1 && p.value == null)));
-    this.pastB.setData(clean(segB).filter((p, i, a) => !(i === a.length - 1 && p.value == null)));
+    const tidy = (a) => a.filter((p, i) => (i === a.length - 1 ? p.value != null : p.time < a[i + 1].time));
+    this.pastA.setData(tidy(segA)); this.pastB.setData(tidy(segB));
+
+    const lastBar = d.at(-1);
+    const fut = [];
     if (fNow) {
-      const last = d.at(-1);
-      const pt = (arr) => arr.map((m, s) => ({ time: toChartTime(last.t + s * step), value: last.close * (1 + m) }));
+      const pt = (arr) => arr.map((m, s) => ({ time: toChartTime(lastBar.t + s * step), value: lastBar.close * (1 + m) }));
       this.next.setData(pt(fNow.med)); this.bandHi.setData(pt(fNow.hi)); this.bandLo.setData(pt(fNow.lo));
+      for (let s = 1; s <= steps; s++) fut.push({ time: toChartTime(lastBar.t + s * step), value: 1 });
     } else { this.next.setData([]); this.bandHi.setData([]); this.bandLo.setData([]); }
+    this.zone.setData(fut);
+
+    // líneas de referencia sobre la realidad mostrada
+    this.lines.forEach((l) => this.real.removePriceLine(l));
+    this.lines = [];
+    const add = (price, color, title, style) => this.lines.push(this.real.createPriceLine({ price, color, lineWidth: 1, lineStyle: style, title }));
+    const ext = (f) => { const v = real.map(f); return [Math.max(...v), Math.min(...v)]; };
+    if (real.length) {
+      if (this.cfg.lHiLo) { const [a, b] = ext((c) => c.high); add(a, '#26a69a', 'Máx', LineStyle.Dashed); add(ext((c) => c.low)[1], '#ef5350', 'Mín', LineStyle.Dashed); }
+      if (this.cfg.lClose) { const [a, b] = ext((c) => c.close); add(a, '#4fc3f7', 'Máx cierre', LineStyle.SparseDotted); add(b, '#4fc3f7', 'Mín cierre', LineStyle.SparseDotted); }
+      if (this.cfg.lOpen) { const [a, b] = ext((c) => c.open); add(a, '#ffd54f', 'Máx apertura', LineStyle.SparseDotted); add(b, '#ffd54f', 'Mín apertura', LineStyle.SparseDotted); }
+    }
+    // tendencia: recta de regresión de los cierres mostrados, prolongada hasta el final del pronóstico
+    if (this.cfg.lTrend && real.length > 2) {
+      const n = real.length, xs = real.map((_, i) => i), ys = real.map((c) => c.close);
+      const mx = (n - 1) / 2, my = ys.reduce((a, b) => a + b, 0) / n;
+      let num = 0, den = 0;
+      xs.forEach((x, i) => { num += (x - mx) * (ys[i] - my); den += (x - mx) ** 2; });
+      const b = num / den, a = my - b * mx;
+      this.trend.setData([{ time: toChartTime(real[0].t), value: a }, { time: toChartTime(real[0].t + (n - 1 + steps) * step), value: a + b * (n - 1 + steps) }]);
+      this.trendSlope = (b * steps) / my;
+    } else { this.trend.setData([]); this.trendSlope = null; }
+
     const times = new Set(real.map((c) => toChartTime(c.t)));
-    this.markers.setMarkers(shown.map((r) => ({ time: toChartTime(r.t0 + (steps - 1) * step), position: 'inBar', shape: 'circle', size: 0.6, color: r.s.hit ? '#26a69a' : '#ef5350' }))
+    this.markers.setMarkers(shown.map((r) => ({ time: toChartTime(r.t0 + (steps - 1) * step), position: 'aboveBar', shape: 'circle', size: 0.7, color: r.s.hit ? '#26a69a' : '#ef5350' }))
       .filter((m) => times.has(m.time)));
     if (fit) requestAnimationFrame(() => requestAnimationFrame(() => this.chart.timeScale().fitContent()));
   }
 
-  describe(d, results, fNow, steps, step) {
+  describe() {
+    const { d, results, fNow, steps, step } = this.last;
     const H = this.H;
     const n = results.length;
     const hits = results.filter((r) => r.s.hit).length;
     const live = results.filter((r) => r.live);
     const avg = (arr, f) => arr.reduce((a, r) => a + f(r), 0) / (arr.length || 1);
+    const pc = (v) => v.toFixed(2).replace('.', ',');
     const err = avg(results, (r) => r.s.err) * 100, naive = avg(results, (r) => r.s.naiveErr) * 100;
     const band = avg(results, (r) => (r.s.inBand ? 1 : 0)) * 100;
     const hitPct = n ? (hits / n) * 100 : 0;
-    this.titleEl.innerHTML = `<b>${this.cfg.coin}/USDT</b> pronóstico próx. ${H.label} <span class="muted">(vela ${H.iv}, ${fmtVol(d.length)} velas de historial)</span>`;
+    this.titleEl.innerHTML = `<b>${this.cfg.coin}/USDT</b> <span class="pred-tag">pronóstico ${H.label}</span> <span class="muted">(vela ${H.iv}, ${fmtVol(d.length)} velas de historial)</span>`;
     this.statsEl.innerHTML = n
-      ? `Acierto subida/bajada <b class="${hitPct > 52 ? 'up' : hitPct < 48 ? 'down' : ''}">${hitPct.toFixed(0)} %</b> (${hits}/${n})`
-        + ` · Error medio <b class="${err < naive ? 'up' : 'down'}">${err.toFixed(2).replace('.', ',')} %</b> <span class="muted" title="Error si se dijera que el precio no cambia">(sin pronóstico ${naive.toFixed(2).replace('.', ',')} %)</span>`
+      ? `Acertó subida/bajada <b class="${hitPct > 52 ? 'up' : hitPct < 48 ? 'down' : ''}">${hitPct.toFixed(0)} %</b> (${hits} de ${n})`
+        + ` · Error medio <b class="${err < naive ? 'up' : 'down'}">${pc(err)} %</b> <span class="muted" title="Error si se dijera que el precio no cambia">(sin pronóstico ${pc(naive)} %)</span>`
         + ` · En zona ${band.toFixed(0)} %`
         + (live.length ? ` · <span title="Predicciones guardadas con la app abierta">en vivo ${live.filter((r) => r.s.hit).length}/${live.length}</span>` : '')
       : 'Aún no hay periodos para evaluar.';
     if (!fNow) { this.nowEl.textContent = 'No hay suficiente historial para pronosticar.'; return; }
-    const last = d.at(-1);
+    const lastBar = d.at(-1);
     const m = fNow.med.at(-1), lo = fNow.lo.at(-1), hi = fNow.hi.at(-1);
     const up = Math.round(fNow.probUp * fNow.n);
-    const until = fmtHour(last.t + (steps + 1) * step);
-    this.nowEl.innerHTML = `<div><b>Hasta las ${until}:</b> <b class="${m >= 0 ? 'up' : 'down'}">${m >= 0 ? '▲' : '▼'} ${fmtPct(m * 100)}</b> → ${fmtPrice(last.close * (1 + m))}`
-      + ` <span class="muted">· subió en ${up} de ${fNow.n} casos parecidos · zona probable ${fmtPrice(last.close * (1 + lo))} – ${fmtPrice(last.close * (1 + hi))}</span></div>`
+    const endT = lastBar.t + (steps + 1) * step;
+    const until = new Date(endT).toDateString() === new Date().toDateString() ? `las ${fmtHour(endT)}` : `el ${fmtDate(endT)}`;
+    const tr = this.trendSlope != null ? ` · tendencia ${this.trendSlope >= 0 ? 'alcista' : 'bajista'}` : '';
+    this.nowEl.innerHTML = `<div><span class="pred-tag">Pronóstico</span> desde ${fmtPrice(lastBar.close)} (cierre de las ${fmtHour(lastBar.t + step)}) hasta ${until}: <b class="${m >= 0 ? 'up' : 'down'}">${m >= 0 ? '▲' : '▼'} ${fmtPct(m * 100)}</b> → <b>${fmtPrice(lastBar.close * (1 + m))}</b>`
+      + ` <span class="muted">· subió en ${up} de ${fNow.n} casos parecidos · zona ${fmtPrice(lastBar.close * (1 + lo))} – ${fmtPrice(lastBar.close * (1 + hi))}${tr}</span></div>`
       + `<div class="disc">Experimental y educativo: busca situaciones parecidas en el pasado; no es asesoramiento financiero.</div>`;
+  }
+
+  legend() {
+    const rows = [
+      [this.cfg.chart === 'candles' ? 'candle' : 'line', THEMES[theme].line, `<b>Realidad</b>: lo que ha hecho el precio (${this.cfg.chart === 'candles' ? 'vela verde = subió, roja = bajó' : 'línea azul'}).`],
+      ['thick', PRED_COLOR, '<b>Pronóstico actual</b>: camino más probable desde ahora (mediana de los casos parecidos).'],
+      ['dot', PRED_COLOR, '<b>Zona probable</b>: entre estas dos líneas acabó el 60 % de los casos parecidos.'],
+      ['area', PRED_COLOR + '44', '<b>Fondo violeta</b>: el futuro, lo que aún no ha pasado.'],
+      ['dash', PRED_COLOR, '<b>Pronósticos anteriores</b>: lo que se predijo al empezar cada periodo, para compararlo con la realidad.'],
+      ['dot-g', '', '<b>● verde</b>: acertó si subía o bajaba. <b>● rojo</b>: falló.'],
+    ];
+    if (this.cfg.lHiLo) rows.push(['dash', '#26a69a', '<b>Máx</b> / <span style="color:#ef5350">Mín</span>: precio más alto y más bajo de lo mostrado (mechas).']);
+    if (this.cfg.lClose) rows.push(['dot', '#4fc3f7', '<b>Máx/Mín de cierre</b>: cierre más alto y más bajo (ignora picos de un momento).']);
+    if (this.cfg.lOpen) rows.push(['dot', '#ffd54f', '<b>Máx/Mín de apertura</b>: apertura más alta y más baja.']);
+    if (this.cfg.lTrend) rows.push(['dash', '#9e9e9e', '<b>Tendencia</b>: recta que mejor se ajusta a los cierres, prolongada hacia el futuro.']);
+    const html = legendRows(rows).replace(swatch('dot-g', ''), '<span class="sw">●</span>');
+    return `<b>Cómo leer el pronóstico</b>${html}
+      <p>Se toma la forma de las últimas velas y se buscan en el historial de la moneda (hasta 40.000 velas) las 25 situaciones más parecidas. Lo que pasó después, ajustado a la volatilidad de hoy, da el pronóstico.</p>
+      <p>Los pronósticos anteriores se calculan solo con datos de antes de cada periodo, sin trampa. «Sin pronóstico» es el error de decir que el precio no cambia: si nuestro error no es menor, el pronóstico no aporta. Lo hecho con la app abierta se guarda y cuenta como «en vivo».</p>
+      <p class="muted">Experimental y educativo. No es asesoramiento financiero.</p>`;
   }
 }
 
 // ---------- paneles: valores por defecto, cambio de tipo y vínculo ----------
-const BASE = { type: 'candles', ema: false, rsi: false, orb: false, levels: true };
+const BASE = { type: 'candles', ema: false, rsi: false, orb: false, lines: 'hover' };
 const KIND_DEFAULTS = {
   history: { kind: 'history', range: '1M', interval: 'auto' },
   live: { kind: 'live', interval: '1m', window: '4h' },
@@ -752,7 +868,7 @@ const KIND_DEFAULTS = {
 const PANEL_DEFAULTS = {
   'hist-A': { ...BASE, ...KIND_DEFAULTS.history, coin: 'BTC', ema: true },
   'live-A': { ...BASE, ...KIND_DEFAULTS.live, coin: 'BTC', orb: true },
-  pred: { kind: 'pred', coin: 'BTC', horizon: '1h' },
+  pred: { kind: 'pred', coin: 'BTC', horizon: '1h', chart: 'candles', show: 8, lHiLo: true, lClose: false, lOpen: false, lTrend: true },
   c1: { ...BASE, ...KIND_DEFAULTS.live, coin: 'ETH' },
   c2: { ...BASE, ...KIND_DEFAULTS.live, coin: 'SOL' },
   c3: { ...BASE, ...KIND_DEFAULTS.live, coin: 'XRP' },
