@@ -1,0 +1,50 @@
+:root { --bg:#0a0e17; --panel:#0f1420; --border:#1f2737; --text:#c7d0e0; --muted:#7c879b; --up:#26a69a; --down:#ef5350; --accent:#4f8cff; }
+[data-theme=light] { --bg:#eef1f6; --panel:#fff; --border:#d9dee8; --text:#2a2f3a; --muted:#6b7385; --up:#089981; --down:#f23645; --accent:#2962ff; }
+* { box-sizing: border-box; }
+html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font:13px/1.35 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+#app { display:flex; flex-direction:column; height:100%; padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left); }
+.topbar { display:flex; justify-content:space-between; align-items:center; padding:6px 10px; border-bottom:1px solid var(--border); }
+.brand { font-weight:700; font-size:15px; }
+.tb-right { display:flex; gap:6px; }
+.grid { flex:1; display:grid; grid-template-columns:1fr 1fr; grid-template-rows:1fr 1fr; gap:6px; padding:6px; min-height:0; }
+.panel { background:var(--panel); border:1px solid var(--border); border-radius:8px; display:flex; flex-direction:column; min-height:0; min-width:0; position:relative; }
+.panel.stale { opacity:.75; }
+.panel header { padding:6px 8px 2px; }
+.controls { display:flex; flex-wrap:wrap; gap:4px; align-items:center; }
+select, input[type=date], button.tog { background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:3px 6px; font-size:12px; }
+select.coin { max-width:170px; font-weight:600; }
+button.tog { cursor:pointer; }
+button.tog.on { background:var(--accent); border-color:var(--accent); color:#fff; }
+.custom { display:inline-flex; gap:3px; align-items:center; }
+.link { cursor:pointer; user-select:none; }
+.phead { margin-top:4px; }
+.ptitle { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.pstats { color:var(--muted); font-size:12px; }
+.big { font-size:18px; font-weight:700; color:var(--text); transition:color .4s; }
+.flash-up { color:var(--up); } .flash-down { color:var(--down); }
+.up { color:var(--up); } .down { color:var(--down); } .muted { color:var(--muted); font-weight:400; }
+.dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--up); animation:pulse 1.5s infinite; }
+.stale .dot { background:var(--down); }
+@keyframes pulse { 50% { opacity:.3; } }
+.chartwrap { flex:1; position:relative; min-height:0; }
+.chart { position:absolute; inset:0; }
+.info { position:absolute; top:6px; left:6px; z-index:5; background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:8px 10px; box-shadow:0 4px 18px #0006; font-size:12px; max-width:260px; }
+.info table { border-collapse:collapse; width:100%; } .info td { padding:1px 4px; } .info td:last-child { text-align:right; font-weight:600; }
+.info ul { margin:6px 0 0; padding-left:16px; } .info .ih { font-weight:600; margin-bottom:4px; padding-right:16px; }
+.info .x { position:absolute; top:4px; right:6px; background:none; border:0; color:var(--muted); cursor:pointer; font-size:14px; }
+.hidden { display:none !important; }
+.signal { border-top:1px solid var(--border); padding:6px 8px; font-size:12px; }
+.signal .disc { color:var(--muted); font-size:11px; margin-top:2px; }
+.sig-long, .sig-t1, .sig-done_t2 { color:var(--up); font-weight:600; }
+.sig-stopped, .sig-bearish { color:var(--down); font-weight:600; }
+.sig-waiting, .sig-forming { font-weight:600; }
+footer { color:var(--muted); font-size:11px; padding:4px 10px 8px; text-align:center; }
+.toast { position:fixed; bottom:20px; left:50%; transform:translateX(-50%); background:var(--accent); color:#fff; padding:10px 16px; border-radius:8px; z-index:99; max-width:90vw; box-shadow:0 4px 18px #0008; }
+@media (max-width: 900px) {
+  .grid { grid-template-columns:1fr; grid-template-rows:none; grid-auto-rows:minmax(460px, 75vh); }
+  .panel.live { min-height:560px; }
+  .brand .muted { display:none; }
+  /* en móvil: primero el directo de la moneda A, luego su histórico, luego la B */
+  #live-A { order:1 } #hist-A { order:2 } #live-B { order:3 } #hist-B { order:4 }
+  select.coin { max-width:140px; }
+}

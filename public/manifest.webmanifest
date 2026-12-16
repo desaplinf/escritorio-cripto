@@ -1,0 +1,3 @@
+{ "name": "Escritorio Cripto", "short_name": "Cripto", "start_url": ".", "display": "standalone",
+  "background_color": "#0f1420", "theme_color": "#0f1420",
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml" }] }

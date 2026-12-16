@@ -1,0 +1,464 @@
+import {
+  createChart, CandlestickSeries, LineSeries, HistogramSeries, createSeriesMarkers, LineStyle,
+} from 'lightweight-charts';
+import './style.css';
+import { loadTopCoins, fetchKlines, subscribeLive, autoInterval, INTERVAL_MS } from './data.js';
+import { ema, rsi, describeTrend } from './indicators.js';
+import { computeORB } from './orb.js';
+
+// ---------- utilidades ----------
+const $ = (sel, root = document) => root.querySelector(sel);
+const h = (tag, attrs = {}, ...kids) => {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'class') el.className = v;
+    else if (v !== undefined && v !== null && v !== false) el.setAttribute(k, v === true ? '' : v);
+  }
+  kids.flat().forEach((c) => el.append(c?.nodeType ? c : document.createTextNode(c ?? '')));
+  return el;
+};
+const fmtPrice = (v) => (v == null || isNaN(v) ? '-' : v.toLocaleString('es-ES', {
+  minimumFractionDigits: v >= 1000 ? 2 : v >= 1 ? 3 : 6, maximumFractionDigits: v >= 1000 ? 2 : v >= 1 ? 4 : 8,
+}));
+const PF = { type: 'custom', formatter: (v) => fmtPrice(v), minMove: 1e-8 };
+const fmtPct = (v) => `${v >= 0 ? '+' : ''}${v.toFixed(2)} %`;
+const fmtVol = (v) => Intl.NumberFormat('es-ES', { notation: 'compact', maximumFractionDigits: 2 }).format(v);
+// lightweight-charts dibuja en UTC; desplazamos para ver la hora local del dispositivo.
+const toChartTime = (ms) => Math.floor(ms / 1000) - new Date(ms).getTimezoneOffset() * 60;
+const fmtDate = (ms, withTime = true) => new Date(ms).toLocaleString('es-ES', withTime
+  ? { day: '2-digit', month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' }
+  : { day: '2-digit', month: '2-digit', year: 'numeric' });
+
+const RANGES = {
+  '1D': 86400e3, '1S': 7 * 86400e3, '1M': 30 * 86400e3, '3M': 91 * 86400e3, '6M': 182 * 86400e3,
+  '1A': 365 * 86400e3, '3A': 3 * 365 * 86400e3, MAX: Date.now() - Date.UTC(2017, 7, 1),
+};
+const RANGE_LABEL = { '1D': '1 día', '1S': '1 semana', '1M': '1 mes', '3M': '3 meses', '6M': '6 meses', '1A': '1 año', '3A': '3 años', MAX: 'Todo', custom: 'Fechas…' };
+const HIST_INTERVALS = ['auto', '5m', '15m', '1h', '4h', '1d', '1w'];
+const LIVE_INTERVALS = ['1s', '1m', '3m', '5m', '15m'];
+
+const THEMES = {
+  dark: { bg: '#0f1420', text: '#c7d0e0', grid: '#1c2433', up: '#26a69a', down: '#ef5350', line: '#4f8cff' },
+  light: { bg: '#ffffff', text: '#2a2f3a', grid: '#eef1f6', up: '#089981', down: '#f23645', line: '#2962ff' },
+};
+
+const store = {
+  get(k, d) { try { return JSON.parse(localStorage.getItem('ce-' + k)) ?? d; } catch { return d; } },
+  set(k, v) { localStorage.setItem('ce-' + k, JSON.stringify(v)); },
+};
+
+let theme = store.get('theme', 'dark');
+let coins = [];
+let notifyOn = store.get('notify', false);
+
+// ---------- Panel ----------
+class Panel {
+  constructor(id, kind, defaults, opts = {}) {
+    this.id = id;
+    this.linkable = opts.linkable || null;
+    this.kind = kind; // 'history' | 'live'
+    this.cfg = { ...defaults, ...store.get('panel-' + id, {}) };
+    this.data = [];
+    this.indicatorSeries = [];
+    this.unsub = null;
+    this.reqId = 0;
+    this.buildDom();
+    this.buildChart();
+  }
+
+  save() { store.set('panel-' + this.id, this.cfg); }
+
+  buildDom() {
+    const c = this.cfg;
+    this.coinSel = h('select', { class: 'coin', title: 'Moneda', onchange: (e) => this.setCoin(e.target.value, true) });
+    this.fillCoins();
+
+    const intervals = this.kind === 'live' ? LIVE_INTERVALS : HIST_INTERVALS;
+    this.intSel = h('select', { title: 'Tamaño de vela', onchange: (e) => { c.interval = e.target.value; this.save(); this.reload(); } },
+      intervals.map((i) => h('option', { value: i, selected: c.interval === i }, i === 'auto' ? 'vela auto' : `vela ${i}`)));
+
+    const kids = [this.coinSel];
+    if (this.kind === 'history') {
+      this.rangeSel = h('select', { title: 'Periodo', onchange: (e) => { c.range = e.target.value; this.save(); this.toggleCustom(); this.reload(); } },
+        Object.entries(RANGE_LABEL).map(([k, l]) => h('option', { value: k, selected: c.range === k }, l)));
+      const today = new Date().toISOString().slice(0, 10);
+      this.fromIn = h('input', { type: 'date', value: c.from || today, max: today, onchange: (e) => { c.from = e.target.value; this.save(); this.reload(); } });
+      this.toIn = h('input', { type: 'date', value: c.to || today, max: today, onchange: (e) => { c.to = e.target.value; this.save(); this.reload(); } });
+      this.customBox = h('span', { class: 'custom' }, this.fromIn, '→', this.toIn);
+      kids.push(this.rangeSel, this.customBox);
+    }
+    kids.push(this.intSel);
+
+    this.typeBtn = h('button', { class: 'tog', title: 'Velas o líneas', onclick: () => { c.type = c.type === 'candles' ? 'line' : 'candles'; this.save(); this.rebuildSeries(); } });
+    const toggle = (key, label, title) => {
+      const b = h('button', { class: 'tog' + (c[key] ? ' on' : ''), title, onclick: () => {
+        c[key] = !c[key]; b.classList.toggle('on', c[key]); this.save();
+        if (key === 'orb') this.refreshORB(); else this.renderIndicators();
+      } }, label);
+      return b;
+    };
+    kids.push(this.typeBtn, toggle('ema', 'EMA', 'Medias móviles exponenciales 20 y 50'), toggle('rsi', 'RSI', 'Índice de fuerza relativa (14)'));
+    if (this.kind === 'live') kids.push(toggle('orb', 'ORB', 'Estrategia apertura EEUU (primera hora)'));
+    if (this.linkable) kids.push(this.linkable);
+
+    this.titleEl = h('div', { class: 'ptitle' });
+    this.statsEl = h('div', { class: 'pstats' });
+    this.chartEl = h('div', { class: 'chart' });
+    this.infoEl = h('div', { class: 'info hidden' });
+    this.signalEl = this.kind === 'live' ? h('div', { class: 'signal hidden' }) : null;
+    this.root = h('section', { class: `panel ${this.kind}`, id: this.id },
+      h('header', {}, h('div', { class: 'controls' }, kids), h('div', { class: 'phead' }, this.titleEl, this.statsEl)),
+      h('div', { class: 'chartwrap' }, this.chartEl, this.infoEl),
+      this.signalEl);
+    this.updateTypeBtn();
+    this.toggleCustom();
+  }
+
+  fillCoins() {
+    const cur = this.cfg.coin;
+    this.coinSel.replaceChildren(...(coins.length ? coins : [{ symbol: cur, name: cur, rank: '' }]).map((co) =>
+      h('option', { value: co.symbol, selected: co.symbol === cur }, `${co.rank ? co.rank + '. ' : ''}${co.symbol} · ${co.name}`)));
+  }
+
+  toggleCustom() { if (this.customBox) this.customBox.style.display = this.cfg.range === 'custom' ? '' : 'none'; }
+  updateTypeBtn() { this.typeBtn.textContent = this.cfg.type === 'candles' ? '🕯 Velas' : '📈 Línea'; }
+
+  buildChart() {
+    const t = THEMES[theme];
+    this.chart = createChart(this.chartEl, {
+      autoSize: true,
+      layout: { background: { color: t.bg }, textColor: t.text, fontSize: 11, panes: { separatorColor: t.grid } },
+      grid: { vertLines: { color: t.grid }, horzLines: { color: t.grid } },
+      rightPriceScale: { borderVisible: false },
+      timeScale: { borderVisible: false, timeVisible: true, secondsVisible: this.cfg.interval === '1s' },
+      localization: { locale: 'es-ES' },
+    });
+    this.vol = this.chart.addSeries(HistogramSeries, { priceScaleId: 'vol', priceFormat: { type: 'volume' }, lastValueVisible: false, priceLineVisible: false });
+    this.chart.priceScale('vol').applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
+    this.rebuildSeries(false);
+    this.chart.subscribeClick((p) => this.onClick(p));
+  }
+
+  applyTheme() {
+    const t = THEMES[theme];
+    this.chart.applyOptions({ layout: { background: { color: t.bg }, textColor: t.text, panes: { separatorColor: t.grid } }, grid: { vertLines: { color: t.grid }, horzLines: { color: t.grid } } });
+    this.rebuildSeries();
+  }
+
+  rebuildSeries(render = true) {
+    const t = THEMES[theme];
+    if (this.series) { this.markers?.detach?.(); this.chart.removeSeries(this.series); }
+    this.maxLine = this.minLine = this.extKey = null;
+    this.orbLines = [];
+    this.series = this.cfg.type === 'candles'
+      ? this.chart.addSeries(CandlestickSeries, { priceFormat: PF, upColor: t.up, downColor: t.down, borderVisible: false, wickUpColor: t.up, wickDownColor: t.down })
+      : this.chart.addSeries(LineSeries, { priceFormat: PF, color: t.line, lineWidth: 2 });
+    this.markers = createSeriesMarkers(this.series, []);
+    this.updateTypeBtn();
+    if (render) {
+      this.render(false);
+      if (this.kind === 'live' && this.cfg.orb) this.refreshORB();
+    }
+  }
+
+  setCoin(sym, fromUser) {
+    if (this.cfg.coin === sym) return;
+    this.cfg.coin = sym; this.save();
+    this.coinSel.value = sym;
+    this.reload();
+    if (fromUser && this.partner && (!this.linkable || $('input', this.linkable).checked)) this.partner.setCoin(sym, false);
+  }
+
+  // ----- datos -----
+  async reload(silent = false) {
+    const id = ++this.reqId;
+    this.unsub?.(); this.unsub = null;
+    if (!silent) this.hideInfo();
+    this.chart.applyOptions({ timeScale: { secondsVisible: this.cfg.interval === '1s' } });
+    if (!silent) this.titleEl.textContent = `${this.cfg.coin}/USDT · cargando…`;
+    try {
+      if (this.kind === 'history') {
+        let start, end = Date.now();
+        if (this.cfg.range === 'custom') {
+          start = new Date(this.cfg.from + 'T00:00:00').getTime();
+          end = Math.min(Date.now(), new Date(this.cfg.to + 'T23:59:59').getTime());
+          if (!(start < end)) throw new Error('Rango de fechas no válido');
+        } else start = end - RANGES[this.cfg.range];
+        let iv = this.cfg.interval === 'auto' ? autoInterval(end - start) : this.cfg.interval;
+        // evita pedir demasiadas velas si el usuario fuerza un intervalo muy fino
+        if ((end - start) / INTERVAL_MS[iv] > 3000) iv = autoInterval(end - start, 3000);
+        this.effInterval = iv;
+        const data = await fetchKlines(this.cfg.coin, iv, { start, end, max: 3000 });
+        if (id !== this.reqId) return;
+        this.data = data;
+        this.render(!silent);
+      } else {
+        this.effInterval = this.cfg.interval;
+        const data = await fetchKlines(this.cfg.coin, this.cfg.interval, { limit: 500 });
+        if (id !== this.reqId) return;
+        this.data = data;
+        this.render(true);
+        this.unsub = subscribeLive(this.cfg.coin, this.cfg.interval, {
+          onKline: (k, closed) => this.onLive(k, closed),
+          onTicker: (tk) => this.onTicker(tk),
+          onStatus: (s) => this.root.classList.toggle('stale', s !== 'live'),
+        });
+        this.refreshORB();
+      }
+    } catch (e) {
+      if (id !== this.reqId) return;
+      this.titleEl.textContent = `${this.cfg.coin}/USDT · error al cargar datos (${e.message}). Reintentando…`;
+      setTimeout(() => id === this.reqId && this.reload(), 8000);
+    }
+  }
+
+  render(fit) {
+    const d = this.data;
+    const t = THEMES[theme];
+    this.timeIndex = new Map(d.map((c, i) => [toChartTime(c.t), i]));
+    this.series.setData(d.map((c) => this.cfg.type === 'candles'
+      ? { time: toChartTime(c.t), open: c.open, high: c.high, low: c.low, close: c.close }
+      : { time: toChartTime(c.t), value: c.close }));
+    this.vol.setData(d.map((c) => ({ time: toChartTime(c.t), value: c.volume, color: (c.close >= c.open ? t.up : t.down) + '55' })));
+    this.renderIndicators();
+    this.updateExtremes();
+    this.updateTitle();
+    if (fit) requestAnimationFrame(() => requestAnimationFrame(() => this.chart.timeScale().fitContent()));
+  }
+
+  renderIndicators() {
+    this.indicatorSeries.forEach((s) => this.chart.removeSeries(s));
+    this.indicatorSeries = [];
+    const closes = this.data.map((c) => c.close);
+    const times = this.data.map((c) => toChartTime(c.t));
+    const toLine = (arr) => arr.map((v, i) => (v == null ? { time: times[i] } : { time: times[i], value: v }));
+    this.ema20 = ema(closes, 20); this.ema50 = ema(closes, 50); this.rsi14 = rsi(closes, 14);
+    if (this.cfg.ema) {
+      const a = this.chart.addSeries(LineSeries, { priceFormat: PF, color: '#f5a623', lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+      const b = this.chart.addSeries(LineSeries, { priceFormat: PF, color: '#b36bff', lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+      a.setData(toLine(this.ema20)); b.setData(toLine(this.ema50));
+      this.indicatorSeries.push(a, b);
+    }
+    if (this.cfg.rsi) {
+      const r = this.chart.addSeries(LineSeries, { color: '#4fc3f7', lineWidth: 1, priceLineVisible: false, priceFormat: { type: 'custom', formatter: (v) => v.toFixed(0), minMove: 1 } }, 1);
+      r.setData(toLine(this.rsi14));
+      [70, 30].forEach((p) => r.createPriceLine({ price: p, color: '#888', lineStyle: LineStyle.Dashed, lineWidth: 1, axisLabelVisible: false }));
+      this.indicatorSeries.push(r);
+      this.chart.panes()[1]?.setHeight(80);
+    }
+  }
+
+  updateExtremes() {
+    const d = this.data;
+    if (!d.length) return;
+    let hi = 0, lo = 0;
+    d.forEach((c, i) => { if (c.high > d[hi].high) hi = i; if (c.low < d[lo].low) lo = i; });
+    const key = `${d[hi].high}|${d[lo].low}|${this.cfg.type}`;
+    if (key === this.extKey) return;
+    this.extKey = key;
+    this.maxLine && this.series.removePriceLine(this.maxLine);
+    this.minLine && this.series.removePriceLine(this.minLine);
+    this.maxLine = this.series.createPriceLine({ price: d[hi].high, color: '#26a69a', lineWidth: 1, lineStyle: LineStyle.Dashed, title: 'Máx' });
+    this.minLine = this.series.createPriceLine({ price: d[lo].low, color: '#ef5350', lineWidth: 1, lineStyle: LineStyle.Dashed, title: 'Mín' });
+    this.extremes = { hi: d[hi], lo: d[lo] };
+    this.updateMarkers();
+  }
+
+  updateMarkers() {
+    const ms = [];
+    if (this.extremes) {
+      ms.push({ time: toChartTime(this.extremes.hi.t), position: 'aboveBar', color: '#26a69a', shape: 'arrowDown', text: 'Máx' });
+      ms.push({ time: toChartTime(this.extremes.lo.t), position: 'belowBar', color: '#ef5350', shape: 'arrowUp', text: 'Mín' });
+    }
+    if (this.cfg.orb && this.orb?.events?.length && this.data.length) {
+      const first = this.data[0].t;
+      const step = INTERVAL_MS[this.effInterval] || 60e3;
+      for (const ev of this.orb.events) {
+        if (ev.t < first) continue;
+        const snap = Math.floor((ev.t - 1) / step) * step; // vela que contiene el evento
+        const colors = { entry: '#2ecc71', t1: '#f1c40f', t2: '#f1c40f', stop: '#e74c3c', bear: '#e74c3c' };
+        ms.push({ time: toChartTime(snap), position: ev.type === 'entry' ? 'belowBar' : 'aboveBar', color: colors[ev.type], shape: ev.type === 'entry' ? 'arrowUp' : 'arrowDown', text: ev.text });
+      }
+    }
+    ms.sort((a, b) => a.time - b.time);
+    // solo marcadores con vela existente
+    this.markers.setMarkers(ms.filter((m) => this.timeIndex?.has(m.time)));
+  }
+
+  updateTitle() {
+    const d = this.data;
+    if (!d.length) { this.titleEl.textContent = `${this.cfg.coin}/USDT · sin datos`; return; }
+    const first = d[0], last = d[d.length - 1];
+    const ch = ((last.close - first.open) / first.open) * 100;
+    if (this.kind === 'history') {
+      this.titleEl.innerHTML = `<b>${this.cfg.coin}/USDT</b> histórico · ${fmtDate(first.t, false)} → ${fmtDate(last.closeT, false)} <span class="muted">(vela ${this.effInterval})</span>`;
+      this.statsEl.innerHTML = `Var. periodo <b class="${ch >= 0 ? 'up' : 'down'}">${fmtPct(ch)}</b> · Máx <b class="up">${fmtPrice(this.extremes.hi.high)}</b> · Mín <b class="down">${fmtPrice(this.extremes.lo.low)}</b>`;
+    } else if (!this.ticker) {
+      this.titleEl.innerHTML = `<b>${this.cfg.coin}/USDT</b> en vivo <span class="dot"></span> <span class="big">${fmtPrice(last.close)}</span>`;
+    }
+  }
+
+  onLive(k, closed) {
+    const d = this.data;
+    const t = THEMES[theme];
+    const last = d[d.length - 1];
+    if (last && last.t === k.t) d[d.length - 1] = k;
+    else if (!last || k.t > last.t) { d.push(k); if (d.length > 1500) d.shift(); this.timeIndex.set(toChartTime(k.t), d.length - 1); }
+    else return;
+    if (d.length > 1500) this.timeIndex = new Map(d.map((c, i) => [toChartTime(c.t), i]));
+    const time = toChartTime(k.t);
+    this.series.update(this.cfg.type === 'candles' ? { time, open: k.open, high: k.high, low: k.low, close: k.close } : { time, value: k.close });
+    this.vol.update({ time, value: k.volume, color: (k.close >= k.open ? t.up : t.down) + '55' });
+    this.updateExtremes();
+    if (closed) {
+      this.renderIndicators();
+      if (this.effInterval !== '1s' || Date.now() - (this.lastOrbCheck || 0) > 60e3) this.maybeRefreshORB();
+    }
+    if (this.ticker) this.renderTicker(k.close);
+    else this.updateTitle();
+  }
+
+  onTicker(tk) { this.ticker = tk; this.renderTicker(tk.last); }
+
+  renderTicker(price) {
+    const tk = this.ticker;
+    const prev = this.lastPrice;
+    this.lastPrice = price;
+    const cls = prev == null ? '' : price > prev ? 'flash-up' : price < prev ? 'flash-down' : '';
+    this.titleEl.innerHTML = `<b>${this.cfg.coin}/USDT</b> en vivo <span class="dot"></span> <span class="big ${cls}">${fmtPrice(price)}</span> <b class="${tk.changePct >= 0 ? 'up' : 'down'}">${fmtPct(tk.changePct)}</b> <span class="muted">24h</span>`;
+    this.statsEl.innerHTML = `24h Máx <b class="up">${fmtPrice(tk.high)}</b> · Mín <b class="down">${fmtPrice(tk.low)}</b> · Vol ${fmtVol(tk.volume)} $ · Gráfico Máx <b class="up">${fmtPrice(this.extremes?.hi.high)}</b> Mín <b class="down">${fmtPrice(this.extremes?.lo.low)}</b>`;
+  }
+
+  // ----- ORB y señales -----
+  maybeRefreshORB() { if (Date.now() - (this.lastOrbCheck || 0) > 30e3) this.refreshORB(); }
+
+  async refreshORB() {
+    if (this.kind !== 'live') return;
+    this.lastOrbCheck = Date.now();
+    clearTimeout(this.orbTimer);
+    this.orbLines?.forEach((l) => this.series.removePriceLine(l));
+    this.orbLines = [];
+    if (!this.cfg.orb) { this.orb = null; this.signalEl.classList.add('hidden'); this.updateMarkers(); return; }
+    const sym = this.cfg.coin;
+    try {
+      const [orb, h1] = await Promise.all([computeORB(sym), fetchKlines(sym, '1h', { limit: 250 })]);
+      if (sym !== this.cfg.coin || !this.cfg.orb) return;
+      this.orb = orb;
+      const L = orb?.levels || {};
+      const add = (price, color, title, style = LineStyle.Solid) => price != null && this.orbLines.push(this.series.createPriceLine({ price, color, lineWidth: 2, lineStyle: style, title }));
+      add(L.orHigh, '#2ecc71', 'ORB máx · COMPRA si cierra encima');
+      add(L.orLow, '#e74c3c', 'ORB mín · no comprar debajo');
+      if (L.entry != null) {
+        add(L.stop, '#e74c3c', 'STOP · vender', LineStyle.Dotted);
+        add(L.t1, '#f1c40f', 'Objetivo 1', LineStyle.Dotted);
+        add(L.t2, '#f1c40f', 'Objetivo 2', LineStyle.Dotted);
+      } else if (L.mid != null) add(L.mid, '#999', 'ORB medio', LineStyle.Dotted);
+      this.updateMarkers();
+
+      // contexto de tendencia en 1h (para no ir contra la tendencia mayor)
+      const closes = h1.map((c) => c.close);
+      const e50 = ema(closes, 50).at(-1), e200 = ema(closes, 200).at(-1), r = rsi(closes, 14).at(-1);
+      const trendUp = e50 > e200;
+      const ctx = `Tendencia 1h: <b class="${trendUp ? 'up' : 'down'}">${trendUp ? 'alcista' : 'bajista'}</b> (EMA50 ${trendUp ? '>' : '<'} EMA200) · RSI 1h <b>${r?.toFixed(0)}</b>${r > 70 ? ' sobrecompra' : r < 30 ? ' sobreventa' : ''}`;
+      let note = '';
+      if (orb?.status.code === 'long' && !trendUp) note = '<br>⚠️ La ruptura va contra la tendencia de 1h: señal más débil.';
+      if (orb?.status.code === 'waiting' && trendUp) note = '<br>✔️ Tendencia de 1h a favor de una ruptura alcista.';
+      const nyOpen = orb ? new Date(orb.session.open).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' }) : '';
+      this.signalEl.innerHTML = `<div><b>Estrategia apertura EEUU (ORB 60 min)</b> <span class="muted">· apertura ${nyOpen} hora local</span></div>
+        <div class="sig-${orb?.status.code}">${orb?.status.text || 'Sin datos'}</div><div class="muted">${ctx}${note}</div>
+        <div class="disc">Educativo. No es asesoramiento financiero; ninguna estrategia garantiza beneficios.</div>`;
+      this.signalEl.classList.remove('hidden');
+      const code = orb?.status.code;
+      if (this.prevOrbCode && code !== this.prevOrbCode && ['long', 't1', 'done_t2', 'stopped', 'bearish'].includes(code)) notify(`${sym}: ${orb.status.text}`);
+      this.prevOrbCode = code;
+    } catch (e) {
+      this.signalEl.textContent = 'No se pudo calcular la estrategia ORB: ' + e.message;
+      this.signalEl.classList.remove('hidden');
+    }
+    this.orbTimer = setTimeout(() => this.refreshORB(), 60e3);
+  }
+
+  // ----- clic en vela -----
+  onClick(p) {
+    if (p.time == null) { this.hideInfo(); return; }
+    const i = this.timeIndex.get(p.time);
+    if (i == null) return;
+    const c = this.data[i];
+    const ch = ((c.close - c.open) / c.open) * 100;
+    const amp = ((c.high - c.low) / c.low) * 100;
+    const trend = describeTrend(this.data, i, this.ema20, this.ema50, this.rsi14);
+    const end = Math.min(c.closeT, Date.now());
+    this.infoEl.innerHTML = `<button class="x" title="Cerrar">✕</button>
+      <div class="ih">${fmtDate(c.t)} → ${fmtDate(end)} <span class="muted">(${this.effInterval})</span></div>
+      <table>
+        <tr><td>Apertura</td><td>${fmtPrice(c.open)}</td></tr>
+        <tr><td>Máximo</td><td class="up">${fmtPrice(c.high)}</td></tr>
+        <tr><td>Mínimo</td><td class="down">${fmtPrice(c.low)}</td></tr>
+        <tr><td>Cierre</td><td>${fmtPrice(c.close)}</td></tr>
+        <tr><td>Variación</td><td class="${ch >= 0 ? 'up' : 'down'}">${fmtPct(ch)}</td></tr>
+        <tr><td>Amplitud</td><td>${amp.toFixed(2)} %</td></tr>
+        <tr><td>Volumen</td><td>${fmtVol(c.volume)} ${this.cfg.coin}</td></tr>
+      </table>
+      <ul>${trend.map((t) => `<li>${t}</li>`).join('')}</ul>`;
+    $('.x', this.infoEl).onclick = () => this.hideInfo();
+    this.infoEl.classList.remove('hidden');
+  }
+  hideInfo() { this.infoEl.classList.add('hidden'); }
+}
+
+// ---------- avisos ----------
+function toast(msg) {
+  const t = h('div', { class: 'toast' }, msg);
+  document.body.append(t);
+  setTimeout(() => t.remove(), 9000);
+}
+function notify(msg) {
+  toast(msg);
+  if (notifyOn && 'Notification' in window && Notification.permission === 'granted') {
+    try { new Notification('Escritorio Cripto', { body: msg }); } catch { /* WebView sin soporte */ }
+  }
+}
+
+// ---------- arranque ----------
+async function main() {
+  const app = $('#app');
+  const notifBtn = h('button', { class: 'tog' + (notifyOn ? ' on' : ''), title: 'Avisos de la estrategia', onclick: async () => {
+    if (!notifyOn && 'Notification' in window && Notification.permission === 'default') await Notification.requestPermission();
+    notifyOn = !notifyOn; store.set('notify', notifyOn); notifBtn.classList.toggle('on', notifyOn);
+    toast(notifyOn ? 'Avisos activados (con la app abierta).' : 'Avisos desactivados.');
+  } }, '🔔 Avisos');
+  const themeBtn = h('button', { class: 'tog', title: 'Tema claro/oscuro', onclick: () => {
+    theme = theme === 'dark' ? 'light' : 'dark'; store.set('theme', theme);
+    document.documentElement.dataset.theme = theme; panels.forEach((p) => p.applyTheme());
+  } }, '🌓');
+  document.documentElement.dataset.theme = theme;
+  app.append(h('div', { class: 'topbar' },
+    h('div', { class: 'brand' }, '₿ Escritorio Cripto ', h('span', { class: 'muted' }, 'estudio · top 30 por capitalización')),
+    h('div', { class: 'tb-right' }, notifBtn, themeBtn)));
+
+  const grid = h('main', { class: 'grid' });
+  app.append(grid, h('footer', {}, 'Datos: Binance (público) y CoinGecko. Herramienta educativa: no es asesoramiento financiero; invertir en cripto conlleva riesgo de pérdida total.'));
+
+  const mkLink = () => h('label', { class: 'link', title: 'Vincular moneda con el panel de la derecha' }, h('input', { type: 'checkbox', checked: true }), '🔗');
+  const base = { type: 'candles', ema: false, rsi: false, orb: false };
+  const panels = [];
+  const rows = [['A', 'BTC'], ['B', 'ETH']];
+  for (const [row, coin] of rows) {
+    const hist = new Panel(`hist-${row}`, 'history', { ...base, coin, range: '1M', interval: 'auto', ema: true }, { linkable: mkLink() });
+    const live = new Panel(`live-${row}`, 'live', { ...base, coin, interval: '1m', orb: row === 'A' });
+    hist.partner = live;
+    live.partner = { setCoin: (s) => { if ($('input', hist.linkable).checked) hist.setCoin(s, false); } };
+    panels.push(hist, live);
+  }
+  panels.forEach((p) => grid.append(p.root));
+
+  coins = await loadTopCoins(30).catch(() => []);
+  panels.forEach((p) => p.fillCoins());
+  panels.forEach((p) => p.reload());
+
+  // refresco del histórico cada 5 minutos (la última vela cambia), sin mover la vista
+  setInterval(() => panels.filter((p) => p.kind === 'history' && p.cfg.range !== 'custom' && !document.hidden).forEach((p) => p.reload(true)), 5 * 60e3);
+}
+
+main();
