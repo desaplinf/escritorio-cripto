@@ -13,8 +13,10 @@ solo copia al dólar o a otra moneda).
 |---|---|
 | Arriba izquierda | Histórico de la moneda principal en el periodo elegido (1 día … todo, o fechas a medida) |
 | Arriba centro | Moneda principal **en directo** (WebSocket; velas de 1s a 15m) con **periodo de estudio** de 30 min a 24 h hacia atrás |
-| Arriba derecha | **Pronóstico** experimental de la próxima 15 min … 24 h, con las predicciones pasadas frente a lo que pasó de verdad |
+| Arriba derecha | **Pronóstico** experimental de 15 min a 1 mes (realidad en velas o línea, líneas de máx/mín, cierres, aperturas y tendencia), con las predicciones pasadas frente a lo que pasó de verdad |
 | Abajo (3 paneles) | Tres monedas distintas, en directo por defecto (cada uno se puede pasar a histórico en ⚙) |
+
+Cada panel tiene un botón **i** que explica qué significa cada color y línea.
 
 **Disposición**: arrastra el asa ⠿ de un panel y suéltalo sobre otro para intercambiarlos;
 arrastra las rayitas entre paneles para cambiar su tamaño; ⤢ amplía un panel a toda la
